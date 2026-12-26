@@ -82,6 +82,7 @@ Find3rdPersonCamTargetVectorFromCachedVectors(float dist, CVector pos, CVector& 
 }
 #endif
 
+// VCS: done
 CWeaponInfo* CWeapon::GetInfo()
 {
     CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(m_eWeaponType);
@@ -89,6 +90,7 @@ CWeaponInfo* CWeapon::GetInfo()
     return info;
 }
 
+// VCS: done
 CWeapon::CWeapon(eWeaponType type, int32 ammo)
 {
     field_0 = 0;
@@ -101,9 +103,10 @@ CWeapon::CWeapon(eWeaponType type, int32 ammo)
     m_bAddRotOffset = false;
 }
 
+// VCS: done
 void CWeapon::InitialiseWeapons(void)
 {
-    CWeaponInfo::Initialise();
+    CWeaponInfo::Initialise(); // not in vcs because of DTZ assets
     CShotInfo::Initialise();
     CExplosion::Initialise();
     CProjectileInfo::Initialise();
@@ -154,6 +157,7 @@ void CWeapon::Initialise(eWeaponType type, int32 ammo)
         CModelInfo::GetModelInfo(model2Id)->AddRef();
 }
 
+// VCS: done
 void CWeapon::Shutdown()
 {
     int32 modelId = CWeaponInfo::GetWeaponInfo(m_eWeaponType)->m_nModelId;
@@ -171,6 +175,7 @@ void CWeapon::Shutdown()
     m_nTimer = 0;
 }
 
+// VCS: done
 bool CWeapon::Fire(CEntity* shooter, CVector* fireSource)
 {
     ASSERT(shooter != nil);
@@ -183,10 +188,33 @@ bool CWeapon::Fire(CEntity* shooter, CVector* fireSource)
     CVector shooterSource;
 #endif
 
+    if (shooter && shooter->IsPed())
+    {
+        // WEAPONTYPE_GRENADE
+        // WEAPONTYPE_DETONATOR_GRENADE
+        // WEAPONTYPE_LANDMINE
+        // WEAPONTYPE_SEAMINE
+        // WEAPONTYPE_TEARGAS
+        // WEAPONTYPE_MOLOTOV
+        // WEAPONTYPE_ROCKET
+        if (m_eWeaponType >= WEAPONTYPE_GRENADE && m_eWeaponType <= WEAPONTYPE_ROCKET)
+        {
+            ((CPed*)shooter)->b1DB_40 = false;
+        }
+    }
+
+    if (m_eWeaponType == WEAPONTYPE_BINOCULARS)
+        return false;
+
     if (!fireSource)
     {
         shooterSource = shooter->GetMatrix() * fireOffset;
         source = &shooterSource;
+    }
+
+    if (shooter && shooter->IsPed() && ((CPed*)shooter)->m_pMyVehicle)
+    {
+        *source += ((CPed*)shooter)->m_pMyVehicle->m_vecMoveSpeed * CTimer::GetTimeStep();
     }
 
     if (m_bAddRotOffset)
@@ -198,6 +226,13 @@ bool CWeapon::Fire(CEntity* shooter, CVector* fireSource)
 
     if (m_eWeaponState != WEAPONSTATE_READY && m_eWeaponState != WEAPONSTATE_FIRING)
         return false;
+
+    if (shooter && shooter->IsPed())
+    {
+        CPed* shooterPed = (CPed*)shooter;
+        if (shooterPed->m_pPointGunAt && shooterPed->m_pPointGunAt->IsPed())
+            ((CPed*)shooterPed->m_pPointGunAt)->ReactOnPlayerDamageByGang(shooterPed);
+    }
 
     bool fired = false;
     bool addFireRateAsDelay = true;
@@ -260,7 +295,8 @@ bool CWeapon::Fire(CEntity* shooter, CVector* fireSource)
             case WEAPONTYPE_MINIGUN:
             case WEAPONTYPE_HELICANNON:
             {
-                if ((TheCamera.PlayerWeaponMode.Mode == CCam::MODE_HELICANNON_1STPERSON || TheCamera.PlayerWeaponMode.Mode == CCam::MODE_M16_1STPERSON) && shooter == FindPlayerPed())
+                if ((TheCamera.PlayerWeaponMode.Mode == CCam::MODE_HELICANNON_1STPERSON || TheCamera.PlayerWeaponMode.Mode == CCam::MODE_M16_1STPERSON) &&
+                    shooter == FindPlayerPed())
                 {
                     addFireRateAsDelay = true;
                     fired = FireM16_1stPerson(shooter);
@@ -501,7 +537,7 @@ bool CWeapon::FireFromCar(CVehicle* shooter, bool left, bool right)
 
     if (shooter)
     {
-        // TODO?: bmx player dirveby + phil cholo driveby sound (bmx vcs no process soundshoot, firesound from driver)
+        // TODO?: bmx player driveby + phil cholo driveby sound (bmx vcs no process soundshoot, firesound from driver)
         if (shooter->pDriver) // any passenger as driver sound?
             DMAudio.PlayOneShot(shooter->pDriver->m_audioEntityId, SOUND_WEAPON_SHOT_FIRED, 0.0f);
         else
@@ -547,6 +583,9 @@ bool CWeapon::FireFromCar(CVehicle* shooter, bool left, bool right)
 bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 {
     ASSERT(shooter != nil);
+    ASSERT(shooter->IsPed());
+
+    CPed* shooterPed = (CPed*)shooter;
 
     CWeaponInfo* info = GetInfo();
 
@@ -554,13 +593,9 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 
     if (CPed::GetFireAnimGround(info, false) != (AnimationId)0)
     {
-        if (RpAnimBlendClumpGetAssociation(shooter->GetClump(), CPed::GetFireAnimGround(info, false)))
+        if (RpAnimBlendClumpGetAssociation(shooterPed->GetClump(), CPed::GetFireAnimGround(info, false)))
             anim2Playing = true;
     }
-
-    ASSERT(shooter->IsPed());
-
-    CPed* shooterPed = (CPed*)shooter;
 
     if (shooterPed == FindPlayerPed())
     {
@@ -627,7 +662,7 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 #endif // GTA_NETWORK
 
 
-        if ((victimPedType != shooterPed->m_nPedType || victimPed == shooterPed->GetSeekTarget()) &&
+        if (!victimPed || (victimPedType != shooterPed->m_nPedType || victimPed == shooterPed->GetSeekTarget()) &&
             victimPed != shooterPed->m_leader || !(CGeneral::GetRandomNumber() & 31))
         {
             if (shooterPed->IsGangMember() && victimPed && !victimPed->CanBeDamagedByThisGangMember(shooterPed))
@@ -638,7 +673,7 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                 continue;
 
             float victimPedRadius = victimEnt ? victimEnt->GetBoundRadius() + info->m_fRadius : info->m_fRadius;
-            if (victimEnt && (victimEnt->bUsesCollision || victimPedState != PED_DEAD))
+            if (victimEnt && (victimEnt->bUsesCollision || victimPedState == PED_DEAD || victimPedState == PED_DRIVING))
             {
                 CVector victimPedPos = victimPed->GetPosition();
                 if (SQR(victimPedRadius) > (victimPedPos - fireSource).MagnitudeSqr())
@@ -650,11 +685,8 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                         (victimPed && (victimPed->m_nWaitState == WAITSTATE_SIT_IDLE || victimPed->m_nWaitState == WAITSTATE_SUN_BATHE_IDLE)))
                     {
                         useLocalPos = true;
-                        if (victimPed)
-                        {
-                            CPedModelInfo* pmi = (CPedModelInfo*)CModelInfo::GetModelInfo(victimPed->GetModelIndex());
-                            victimPedCol = pmi->AnimatePedColModelSkinnedWorld(victimPed->GetClump());
-                        }
+                        CPedModelInfo* pmi = (CPedModelInfo*)CModelInfo::GetModelInfo(victimPed->GetModelIndex());
+                        victimPedCol = pmi->AnimatePedColModelSkinnedWorld(victimPed->GetClump());
                     }
                     else if (victimPed->DyingOrDead())
                     {
@@ -679,7 +711,11 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                         s++;
                     }
 
-                    if (!(victimPed && victimPed->IsPlayer() && victimPedState == PED_GETUP))
+                    if (!((victimPed && victimPed->IsPlayer()
+#ifdef GTA_NETWORK
+                        || mgPed && mgPed->GetID() <= eElementID::MG_ELEMENT_PLAYER_PED_ID
+#endif
+                        ) && victimPedState == PED_GETUP))
                     {
                         if (collided)
                         {
@@ -689,7 +725,13 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 
                             CVector2D posOffset(shooterPed->GetPosition().x - victimPedPos.x, shooterPed->GetPosition().y - victimPedPos.y);
 
-                            int32 localDir = victimPed ? victimPed->GetLocalDirection(posOffset) : 0;
+                            int32 localDir = 0;
+                            if (victimPed)
+                                localDir = victimPed->GetLocalDirection(posOffset);
+#ifdef GTA_NETWORK
+                            else
+                                localDir = CPed::GetLocalDirection(posOffset, mgPed->GetSync().ped->m_fRotationCur);
+#endif
 
                             bool isHeavy = m_eWeaponType == WEAPONTYPE_BASEBALLBAT
                                 || m_eWeaponType == WEAPONTYPE_NIGHTSTICK
@@ -698,6 +740,7 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                 || m_eWeaponType == WEAPONTYPE_KNIFE
                                 || m_eWeaponType == WEAPONTYPE_CLEAVER
                                 || m_eWeaponType == WEAPONTYPE_MACHETE;
+
                             if (shooterPed->m_fDamageImpulse == 0.0f)
                                 shooterPed->m_pDamageEntity = victimPed;
 
@@ -718,8 +761,8 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                                 victimBike->pDriver->ReactToAttack(shooterPed);
                                             else
                                             {
-                                                if (victimVeh->pPassengers[0])
-                                                    victimVeh->pPassengers[0]->ReactToAttack(shooterPed);
+                                                if (victimVeh->GetPassenger(0))
+                                                    victimVeh->GetPassenger(0)->ReactToAttack(shooterPed);
                                             }
                                             continue;
                                         }
@@ -736,31 +779,36 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 
                                 victimPed->StartFightDefend(localDir, hitLevel, 10);
 #endif
-
-                                if (!victimPed->DyingOrDead())
-                                {
-                                    if (shooterPed->IsPlayer() && isHeavy && anim2Playing)
-                                        damage = 100.0f;
-                                    else if (shooterPed->IsPlayer() && ((CPlayerPed*)shooterPed)->bAdrenalineActive)
-                                        damage = bQuadDamage ? 4.0f * info->m_nDamage : 3.5f * info->m_nDamage;
-#ifdef GTA_NETWORK
-                                    else if ((victimPed && victimPed->IsPlayer()) || (mgPed && mgPed->GetID() <= eElementID::MG_ELEMENT_PLAYER_PED_ID) && isHeavy)
-                                        damage = bQuadDamage ? 4.0f * info->m_nDamage : 2.0f * info->m_nDamage;
-#endif
-                                    else if (shooterPed->IsPlayer() && m_eWeaponType == WEAPONTYPE_KATANA)
-                                        damage = 100.0f;
-                                    else if (bQuadDamage)
-                                        damage = 4.0f * info->m_nDamage;
-
-                                    damage = Min(damage, 255.0f);
-
-                                    victimPed->InflictDamage(shooterPed, m_eWeaponType, damage, PEDPIECE_TORSO, localDir);
-                                }
                             }
 
-                            if (CGame::nastyGame && victimPed->GetIsOnScreen())
+                            damage = 0.0f;
+                            if (victimPedState != PED_DIE && victimPedState != PED_DEAD)
                             {
-                                CVector dir = collisionDist * RecipSqrt(1.0f, 10.0f * collisionDist.MagnitudeSqr());
+                                float baseDamage = bQuadDamage ? Min(4.0f * info->m_nDamage, 255.0f) : (float)info->m_nDamage;
+
+                                if (shooterPed->IsPlayer() && isHeavy && anim2Playing)
+                                    damage = 100.0f;
+                                else if (shooterPed->IsPlayer() && ((CPlayerPed*)shooterPed)->bAdrenalineActive)
+                                    damage = baseDamage * 3.5f;
+#ifdef GTA_NETWORK
+                                else if ((victimPed && victimPed->IsPlayer() || mgPed && mgPed->GetID() <= eElementID::MG_ELEMENT_PLAYER_PED_ID) && isHeavy)
+                                    damage = baseDamage * 2.0f;
+#else
+                                else if (victimPed && victimPed->IsPlayer() && isHeavy)
+                                    damage = baseDamage * 2.0f;
+#endif
+                                else if (shooterPed->IsPlayer() && m_eWeaponType == WEAPONTYPE_KATANA)
+                                    damage = 100.0f;
+                                else
+                                    damage = baseDamage;
+
+                                if (victimPed)
+                                    victimPed->InflictDamage(shooterPed, m_eWeaponType, (int32)damage, PEDPIECE_TORSO, localDir);
+                            }
+
+                            if (CGame::nastyGame && victimEnt->GetIsOnScreen())
+                            {
+                                CVector dir = collisionDist * RecipSqrt(1.0f, collisionDist.MagnitudeSqr());
 
                                 CParticle::AddParticle(PARTICLE_BLOOD, bloodPos, dir);
                                 CParticle::AddParticle(PARTICLE_BLOOD, bloodPos, dir);
@@ -779,7 +827,7 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
 
                                 if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
                                 {
-                                    if (victimPed->m_nPedState != PED_DEAD && !((CTimer::GetFrameCounter() + 17) & 1) || victimPed->m_nPedState == PED_DEAD && !((CTimer::GetFrameCounter() + 17) & 3))
+                                    if (victimPedState != PED_DEAD && !((CTimer::GetFrameCounter() + 17) & 1) || victimPedState == PED_DEAD && !((CTimer::GetFrameCounter() + 17) & 3))
                                     {
                                         CParticle::AddParticle(PARTICLE_TEST, bloodPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.2f);
                                     }
@@ -794,10 +842,20 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                     newDir.z = 0.01f;
                                     CParticle::AddParticle(PARTICLE_DEBRIS2, bloodPos, newDir);
 
-                                    CVector dropDir(CGeneral::GetRandomNumberInRange(-0.15f, 0.15f), CGeneral::GetRandomNumberInRange(0.1f, 0.35f), 0.f);
+                                    if (shooterPed->IsPed() && field_0 < 0)
+                                    {
+                                        DMAudio.PlayOneShot(shooterPed->m_audioEntityId, SOUND_205, 1.0f);
+                                        field_0 = CGeneral::GetRandomNumberInRange(0, 3);
+                                    }
+                                    else
+                                    {
+                                        field_0--;
+                                    }
+
+                                    /*CVector dropDir(CGeneral::GetRandomNumberInRange(-0.15f, 0.15f), CGeneral::GetRandomNumberInRange(0.1f, 0.35f), 0.f);
                                     CVector dropPos(CGeneral::GetRandomNumberInRange(SCREEN_STRETCH_X(50.0f), SCREEN_STRETCH_FROM_RIGHT(50.0f)),
                                         CGeneral::GetRandomNumberInRange(SCREEN_STRETCH_Y(50.0f), SCREEN_STRETCH_FROM_BOTTOM(50.0f)), 1.f);
-                                    /*CParticle::AddParticle(PARTICLE_BLOODDROP, dropPos, dropDir, nil, CGeneral::GetRandomNumberInRange(0.1f, 0.15f),
+                                    CParticle::AddParticle(PARTICLE_BLOODDROP, dropPos, dropDir, nil, CGeneral::GetRandomNumberInRange(0.1f, 0.15f),
                                         CRGBA(0, 0, 0, 0), 0, 0, CGeneral::GetRandomNumber() & 1, 0);
                                     */
                                 }
@@ -810,34 +868,37 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                 }
                             }
 
-                            if (!victimPed->OnGround())
+                            if (victimPed)
                             {
-                                if (victimPed->m_fHealth > 0.0f && (victimPed->m_fHealth < 30.0f && victimPedHealth > 30.0f ||
-                                                                       (isHeavy || m_eWeaponType == WEAPONTYPE_BRASSKNUCKLE) && !victimPed->IsPlayer()))
+                                if (victimPedState != PED_FALL && victimPedState != PED_DIE && victimPedState != PED_DEAD)
+                                {
+                                    if (victimPed->m_fHealth > 0.0f && (victimPed->m_fHealth < 30.0f && victimPedHealth > 30.0f ||
+                                        !victimPed->IsPlayer() && (isHeavy || m_eWeaponType == WEAPONTYPE_BRASSKNUCKLE)))
+                                    {
+                                        posOffset.Normalise();
+                                        victimPed->bIsStanding = false;
+                                        if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
+                                            victimPed->ApplyMoveForce(posOffset.x * -2.0f, posOffset.y * -2.0f, 2.0f);
+                                        else
+                                            victimPed->ApplyMoveForce(posOffset.x * -5.0f, posOffset.y * -5.0f, 3.0f);
+
+                                        if (isHeavy && !victimPed->IsPlayer())
+                                            victimPed->SetFall(3000, AnimationId(ANIM_STD_HIGHIMPACT_FRONT + localDir), false);
+                                        else
+                                            victimPed->SetFall(1500, AnimationId(ANIM_STD_HIGHIMPACT_FRONT + localDir), false);
+
+                                        shooterPed->SetSeekTarget(victimPed);
+                                    }
+                                }
+                                else if (victimPed->m_nPedState == PED_DIE && !anim2Playing)
                                 {
                                     posOffset.Normalise();
                                     victimPed->bIsStanding = false;
                                     if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
-                                        victimPed->ApplyMoveForce(posOffset.x * -2.0f, posOffset.y * -2.0f, 2.0f);
+                                        victimPed->ApplyMoveForce(-posOffset.x, -posOffset.y, 1.0f);
                                     else
                                         victimPed->ApplyMoveForce(posOffset.x * -5.0f, posOffset.y * -5.0f, 3.0f);
-
-                                    if (isHeavy && victimPed->IsPlayer())
-                                        victimPed->SetFall(3000, AnimationId(ANIM_STD_HIGHIMPACT_FRONT + localDir), false);
-                                    else
-                                        victimPed->SetFall(1500, AnimationId(ANIM_STD_HIGHIMPACT_FRONT + localDir), false);
-
-                                    shooterPed->SetSeekTarget(victimPed);
                                 }
-                            }
-                            else if (victimPed->Dying() && !anim2Playing)
-                            {
-                                posOffset.Normalise();
-                                victimPed->bIsStanding = false;
-                                if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
-                                    victimPed->ApplyMoveForce(posOffset.x * -1.0f, posOffset.y * -1.0f, 1.0f);
-                                else
-                                    victimPed->ApplyMoveForce(posOffset.x * -5.0f, posOffset.y * -5.0f, 3.0f);
                             }
 
                             m_eWeaponState = WEAPONSTATE_MELEE_MADECONTACT;
@@ -849,7 +910,6 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                     m_eWeaponType != WEAPONTYPE_KATANA &&
                                     m_eWeaponType != WEAPONTYPE_CHAINSAW)
                                 {
-
                                     if (victimPed->m_nPedType == PEDTYPE_COP)
                                         CEventList::RegisterEvent(EVENT_ASSAULT_POLICE, EVENT_ENTITY_PED, victimPed, shooterPed, 2000);
                                     else
@@ -863,9 +923,8 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                                         CEventList::RegisterEvent(EVENT_ASSAULT_NASTYWEAPON, EVENT_ENTITY_PED, victimPed, shooterPed, 2000);
                                 }
                             }
-
 #ifdef GTA_NETWORK
-                            if (!victimPed && mgPed)
+                            else if (mgPed)
                             {
                                 cMultiGame& Game = cMultiGame::Instance();
                                 net::pckt_melee packet{};
@@ -913,9 +972,7 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
             packet.shooter_id = Game.GetElementFromEntity(FindPlayerPed())->GetID(); // not shooterPed?
             packet.localDir = 0;
             packet.weapon = m_eWeaponType;
-            float damage = info->m_nDamage;
-            if (bQuadDamage) damage *= 4.0f;
-            damage = Min(damage, 255.0f);
+            int32 damage = bQuadDamage ? Min(4 * info->m_nDamage, 255) : info->m_nDamage;
             packet.damage = (uint8)damage;
             packet.bIsHeavy = true;
             packet.bAnim2Playing = anim2Playing;
@@ -934,9 +991,9 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
         {
             if (nearCar->IsLawEnforcementVehicle())
             {
-                FindPlayerPed()->SetWantedLevelNoDrop(1);
+                if (CWanted::WorkOutPolicePresence(shooterPed->GetPosition(), 40.0f) > 0)
+                    FindPlayerPed()->SetWantedLevelNoDrop(1);
             }
-            CEventList::RegisterEvent(EVENT_ASSAULT, EVENT_ENTITY_VEHICLE, nearCar, shooterPed, 2000);
         }
         float oldHealth = nearCar->m_fHealth;
         if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
@@ -947,15 +1004,16 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
                 CParticle::AddParticle(PARTICLE_SPARK, gaTempSphereColPoints[0].point, gaTempSphereColPoints[0].normal * 0.1f);
             }
         }
+        int32 vehDmg = bQuadDamage ? Min(4 * info->m_nDamage, 255) : info->m_nDamage;
         if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
         {
-            nearCar->VehicleDamage(info->m_nDamage * (0.00075f * nearCar->m_pHandling->fMass), gaTempSphereColPoints[0].pieceB, nil, nil, nil, WEAPONTYPE_RAMMEDBYCAR);
+            nearCar->VehicleDamage(vehDmg * (0.00075f * nearCar->m_pHandling->fMass), gaTempSphereColPoints[0].pieceB, nil, nil, nil, WEAPONTYPE_RAMMEDBYCAR);
 
             // CParticle::AddParticle(PARTICLE_HEATHAZE, gaTempSphereColPoints[0].point, CVector(0.0f, 0.0f, 0.0f), 0, 0.0f, 0, 0, 0, 0);
         }
         else
         {
-            nearCar->VehicleDamage(info->m_nDamage * (0.01f * nearCar->m_pHandling->fMass), gaTempSphereColPoints[0].pieceB, nil, nil, nil, WEAPONTYPE_RAMMEDBYCAR);
+            nearCar->VehicleDamage(vehDmg * (0.01f * nearCar->m_pHandling->fMass), gaTempSphereColPoints[0].pieceB, nil, nil, nil, WEAPONTYPE_RAMMEDBYCAR);
         }
         if (nearCar->m_fHealth < oldHealth)
         {
@@ -1017,12 +1075,13 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
             }
         }
     }
+
     if (m_eWeaponType == WEAPONTYPE_CHAINSAW)
     {
         CEntity* nearStatic = (CObject*)CWorld::TestSphereAgainstWorld(fireSource, info->m_fRadius, nil, true, false, false, true, false, false, false);
         if (nearStatic)
         {
-            for (int i = 0; i < 4; i++)
+            for (int32 i = 0; i < 4; i++)
             {
                 CParticle::AddParticle(PARTICLE_SPARK_SMALL, gaTempSphereColPoints[0].point, CVector(0.0f, 0.0f, 0.3f), 0, 0.0f, 0, 0, 0, 0);
                 CParticle::AddParticle(PARTICLE_SPARK, gaTempSphereColPoints[0].point, 0.1f * gaTempSphereColPoints[0].normal, 0, 0.0f, 0, 0, 0, 0);
@@ -1048,7 +1107,6 @@ bool CWeapon::FireMelee(CEntity* shooter, CVector& fireSource)
     return true;
 }
 
-// TODO !! new stuff
 bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* targetEntity, CVector* targetPos)
 {
     ASSERT(shooter != nil);
@@ -1059,9 +1117,13 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     CVector source, target;
     CColPoint point;
     CEntity* victim = nil;
+    bool bHitWater = false;
 
     if (targetPos)
+    {
         target = *targetPos;
+        source = *fireSource;
+    }
 
     CVector* fireSourceOld = fireSource;
     source = *fireSource;
@@ -1076,6 +1138,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
 
     CVector vel = ((CPed*)shooter)->m_vecMoveSpeed;
     int32 shooterMoving = false;
+
     if (Abs(vel.x) > 0.0f && Abs(vel.y) > 0.0f)
         shooterMoving = true;
 
@@ -1083,9 +1146,14 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     {
         static float prev_heading = 0.0f;
         float heading_diff = fabs(((CPed*)shooter)->m_fRotationCur - prev_heading);
-        if (heading_diff > 0.0f) changed_heading = true;
         prev_heading = ((CPed*)shooter)->m_fRotationCur;
+        if (heading_diff > 0.0f)
+            changed_heading = true;
     }
+
+    bool bQuadDamage = false;
+    if (shooter == FindPlayerPed() && FindPlayerPed()->HasQuadDamage())
+        bQuadDamage = true;
 
 #ifdef EX_CODE
     if (gb_feature_CarGunLol && shooter == FindPlayerPed())
@@ -1126,45 +1194,104 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     }
 #endif
 
-    if (shooter->IsPed() && ((CPed*)shooter)->m_pPointGunAt)
+    if (targetEntity)
+    {
+        CVehicle* targetVeh = (CVehicle*)targetEntity;
+        if (targetVeh->pDriver && targetVeh->pDriver->bIsOccupant)
+            targetVeh->pDriver->bUsesCollision = true;
+
+        for (int32 i = 0; i < targetVeh->m_nNumMaxPassengers; i++)
+        {
+            CPed* pass = targetVeh->GetPassenger(i);
+            if (pass && pass->bIsOccupant)
+                pass->bUsesCollision = true;
+        }
+
+        bool bHitOccupant = false;
+        if (ProcessLineOfSight(source, target, point, victim, m_eWeaponType, shooter, false, false, true, false, false, true, false, true))
+        {
+#ifdef FIX_BUGS
+            if (victim && victim->IsPed())
+#else
+            if (victim->IsPed())
+#endif
+            {
+                CPed* hitPed = (CPed*)victim;
+                if (hitPed->bIsOccupant && hitPed->InVehicle() && hitPed->m_pMyVehicle == targetVeh)
+                    bHitOccupant = true;
+            }
+        }
+
+        if (targetVeh->pDriver)
+            targetVeh->pDriver->bUsesCollision = false;
+
+        for (int32 i = 0; i < targetVeh->m_nNumMaxPassengers; i++)
+        {
+            if (targetVeh->GetPassenger(i))
+                targetVeh->GetPassenger(i)->bUsesCollision = false;
+        }
+
+        if (!bHitOccupant)
+            return false;
+    }
+    else if (shooter->IsPed() && ((CPed*)shooter)->m_pPointGunAt)
     {
         CPed* shooterPed = (CPed*)shooter;
-        if (shooterPed->bIsDoingDriveby || shooterPed->bIsHeliFlybyActive || shooterPed->m_pedIK.m_flags & CPedIK::GUN_POINTED_SUCCESSFULLY)
+        if (shooterPed->bIsDoingDriveby || shooterPed->bIsHeliFlybyActive || (shooterPed->m_pedIK.m_flags & CPedIK::GUN_POINTED_SUCCESSFULLY))
         {
-            int32 accuracy = shooterPed->m_wepAccuracy;
-            int32 inaccuracy = 100 - accuracy;
+            float inaccuracy = (float)(100.0f - shooterPed->m_wepAccuracy);
+            CEntity* threatAttack = shooterPed->m_pPointGunAt;
 
-            CPed* threatAttack = (CPed*)shooterPed->m_pPointGunAt;
-            if (threatAttack->IsPed())
+            target = threatAttack->GetPosition();
+
+#ifdef GTA_NETWORK
+            if (gIsMultiplayerGame && threatAttack->IsMultiplayer() && shooter == FindPlayerPed())
             {
-                threatAttack->m_pedIK.GetComponentPosition(target, PED_MID);
-                threatAttack->ReactToPointGun(shooter);
+                CPlayerPed* playerShooter = (CPlayerPed*)shooter;
+                target = playerShooter->m_vecWeaponTarget;
+                inaccuracy = (playerShooter->m_fFreeAimDistanceBlendMG + playerShooter->m_fFreeAimDistanceMG) * 1.0f;
+                playerShooter->bCCD_80 = true;
             }
             else
-                target = threatAttack->GetPosition();
+#endif
+                if (threatAttack->IsPed())
+                {
+                    ((CPed*)threatAttack)->m_pedIK.GetComponentPosition(target, PED_MID);
+                    ((CPed*)threatAttack)->ReactToPointGun(shooter);
+                }
+                else
+                {
+                    target = threatAttack->GetPosition();
+                }
 
-            target -= *fireSource;
+            target -= source;
             float distToTarget = Max(target.Magnitude(), 0.01f);
             target *= info->m_fRange / distToTarget;
-            target += *fireSource;
+            target += source;
 
-            if (shooter == FindPlayerPed() && inaccuracy != 0.f)
+            if (shooter == FindPlayerPed() && inaccuracy != 0.0f)
             {
-                float newInaccuracy = fPlayerAimScale * FindPlayerPed()->m_fAttackButtonCounter * (inaccuracy * Min(1.f, fPlayerAimScaleDist / distToTarget));
+                float newInaccuracy = fPlayerAimScale * FindPlayerPed()->m_fAttackButtonCounter *
+                    (inaccuracy * Min(1.0f, fPlayerAimScaleDist / distToTarget));
                 if (FindPlayerPed()->bIsDucking)
                     newInaccuracy *= 0.4f;
 
-                target.x += CGeneral::GetRandomNumberInRange(-0.15f, 0.15f) * newInaccuracy;
-                target.y += CGeneral::GetRandomNumberInRange(-0.15f, 0.15f) * newInaccuracy;
-                target.z += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f) * newInaccuracy;
-                FindPlayerPed()->m_fAttackButtonCounter += info->m_nDamage * 0.04f;
+                if (!FindPlayerPed()->bFreeAimingActive)
+                {
+                    target.x += CGeneral::GetRandomNumberInRange(-0.15f, 0.15f) * newInaccuracy;
+                    target.y += CGeneral::GetRandomNumberInRange(-0.15f, 0.15f) * newInaccuracy;
+                    target.z += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f) * newInaccuracy;
+                }
+
+                int32 dmg = bQuadDamage ? Min(4 * info->m_nDamage, 255) : info->m_nDamage;
+                FindPlayerPed()->m_fAttackButtonCounter += dmg * 0.04f;
             }
-            else if (inaccuracy > 0.f)
+            else if (inaccuracy > 0.0f)
             {
                 if (threatAttack == FindPlayerPed())
                 {
                     float speed = Min(0.33f, FindPlayerPed()->m_vecMoveSpeed.Magnitude());
-                    inaccuracy *= (0.3f * speed * 100.f / 33.f + 0.8f);
+                    inaccuracy *= (0.3f * speed * 100.0f / 33.0f + 0.8f);
                 }
                 target.x += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f) * inaccuracy;
                 target.y += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f) * inaccuracy;
@@ -1175,7 +1302,13 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
                 CWorld::bIncludeDeadPeds = true;
 
             CWorld::bIncludeBikers = true;
-            ProcessLineOfSight(*fireSource, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
+            CWorld::bIncludeCarTyres = true;
+            bool hasHit = ProcessLineOfSight(source, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
+            if (hasHit)
+                CheckForShootingVehicleOccupant(&victim, &point, m_eWeaponType, source, target);
+
+            bHitWater = CheckBulletWaterCollision(source, target, point, hasHit);
+            CWorld::bIncludeCarTyres = false;
             CWorld::bIncludeDeadPeds = false;
             CWorld::bIncludeBikers = false;
         }
@@ -1188,7 +1321,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
             shooterPed->TransformToNode(target, PED_HANDR);
 
             CWorld::bIncludeBikers = true;
-            ProcessLineOfSight(*fireSource, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
+            ProcessLineOfSight(source, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
             CWorld::bIncludeBikers = false;
         }
 #ifdef FIX_BUGS
@@ -1200,7 +1333,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
         ahead.Normalise();
 #endif
 
-#ifdef FIX_BUGS
+#ifdef FIX_BUGS // free aim point
         if (shooter == FindPlayerPed() && FindPlayerPed()->bFreeAimingActive)
         {
             CEntity* threatAttack = ((CPed*)shooter)->m_pPointGunAt;
@@ -1276,20 +1409,22 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     }
     else
     {
-        uint32 model = shooter->GetModelIndex();
-        if (model == MI_HUNTER || model == MI_SEASPAR || model == MI_SPARROW)
+        if (shooter->GetModelIndex() == MI_HUNTER || shooter->GetModelIndex() == MI_SEASPAR ||
+            shooter->GetModelIndex() == MI_AUTOGYRO /*|| shooter->GetModelIndex() == MI_SPARROW*/)
         {
             float inaccuracyMult = 0.6f;
             target = shooter->GetForward();
             if (shooter->GetStatus() == STATUS_PLAYER)
             {
                 target *= info->m_fRange;
-                target += *fireSource;
-                CWeapon::DoDriveByAutoAiming(FindPlayerPed(), (CVehicle*)shooter, fireSource, &target);
-                target -= *fireSource;
+                target += source;
+                CWeapon::DoDriveByAutoAiming(FindPlayerPed(), (CVehicle*)shooter, &source, &target);
+                target -= source;
                 target.Normalise();
-                if (model == MI_SEASPAR || model == MI_SPARROW)
+                if (shooter->GetModelIndex() == MI_SEASPAR /*|| shooter->GetModelIndex() == MI_SPARROW*/)
                     inaccuracyMult = 0.1f;
+                else if (shooter->GetModelIndex() == MI_AUTOGYRO)
+                    inaccuracyMult = 0.075f;
                 else
                     inaccuracyMult = 0.3f;
             }
@@ -1299,17 +1434,19 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
 
             target.Normalise();
             target *= info->m_fRange;
-            target += *fireSource;
+            target += source;
             CWorld::pIgnoreEntity = shooter;
-            ProcessLineOfSight(*fireSource, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, true, false, true);
+            ProcessLineOfSight(source, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, true, false, true);
             CWorld::pIgnoreEntity = nil;
 
             int32 rotSpeed = 1;
             if (m_eWeaponType == WEAPONTYPE_M4)
                 rotSpeed = 4;
+            else if (m_eWeaponType == WEAPONTYPE_M60)
+                rotSpeed = 2;
 
             CVector bulletPos;
-            if (CHeli::TestBulletCollision(fireSource, &target, &bulletPos, 4))
+            if (CHeli::TestBulletCollision(&source, &target, &bulletPos, 4))
             {
                 for (int32 i = 0; i < 16; i++)
                     CParticle::AddParticle(PARTICLE_SPARK, bulletPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.0f, rotSpeed);
@@ -1323,18 +1460,18 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
             CVector2D rotOffset(-Sin(shooterAngle), Cos(shooterAngle));
             rotOffset.Normalise();
 
-            target = *fireSource;
+            target = source;
             target.x += rotOffset.x * info->m_fRange;
             target.y += rotOffset.y * info->m_fRange;
 
-            CParticle::HandleShootableBirdsStuff(shooter, *fireSource);
+            CParticle::HandleShootableBirdsStuff(shooter, source);
             if (shooter->IsPed() && ((CPed*)shooter)->bDoomAim && (shooter != FindPlayerPed() || !info->IsFlagSet(WEAPONFLAG_CANAIM)))
             {
-                CWeapon::DoDoomAiming(shooter, fireSource, &target);
+                CWeapon::DoDoomAiming(shooter, &source, &target);
             }
 
             CWorld::bIncludeBikers = true;
-            ProcessLineOfSight(*fireSource, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
+            ProcessLineOfSight(source, target, point, victim, m_eWeaponType, shooter, true, true, true, true, true, false, false, true);
             CWorld::bIncludeBikers = false;
 
             int32 rotSpeed = 1;
@@ -1342,7 +1479,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
                 rotSpeed = 4;
 
             CVector bulletPos;
-            if (CHeli::TestBulletCollision(fireSource, &target, &bulletPos, 4))
+            if (CHeli::TestBulletCollision(&source, &target, &bulletPos, 4))
             {
                 for (int32 i = 0; i < 16; i++)
                     CParticle::AddParticle(PARTICLE_SPARK, bulletPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.0f, rotSpeed);
@@ -1367,7 +1504,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     if (shooter == FindPlayerPed())
     {
         if (!(CTimer::GetFrameCounter() & 3))
-            MakePedsJumpAtShot((CPhysical*)shooter, fireSource, &target);
+            MakePedsJumpAtShot((CPhysical*)shooter, &source, &target);
     }
 
 #ifdef GTA_NETWORK
@@ -1379,7 +1516,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
         packet.pckt_id = gtMP_PacketIDs.fire_instant_hit.pckt_id;
         packet.weapon_type = m_eWeaponType;
         packet.firing_rate = info->m_nFiringRate;
-        packet.fire_source = *fireSource;
+        packet.fire_source = source;
         packet.target = target;
         packet.shooter_id = Game.GetElementFromEntity(shooter)->GetID();
         packet.changed_heading = changed_heading;
@@ -1409,7 +1546,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
             CParticle::AddParticle(PARTICLE_SPARK, bulletPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.0f, rotSpeed);
     }
 
-    DoBulletImpact(shooter, victim, fireSource, &target, &point, ahead);
+    DoBulletImpact(shooter, victim, &source, &target, &point, ahead);
 
     if (victim && victim->IsVehicle() && !targetEntity)
     {
@@ -1422,8 +1559,7 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
         {
             for (int32 i = 0; i < veh->m_nNumMaxPassengers; i++)
             {
-                CPed* pass = veh->GetPassenger(i);
-                if (pass && pass->bIsOccupant)
+                if (veh->GetPassenger(i) && veh->GetPassenger(i)->bIsOccupant)
                 {
                     hasOccupant = true;
                     break;
@@ -1438,9 +1574,10 @@ bool CWeapon::FireInstantHit(CEntity* shooter, CVector* fireSource, CEntity* tar
     return true;
 }
 
+// VCS: done
 void CWeapon::AddGunFlashBigGuns(CVector start, CVector dir)
 {
-#if 0
+#if 0 // empty in vcs, moved for mp into FireInstantHitParticles
     CPointLights::AddLight(CPointLights::LIGHT_POINT,
         start, CVector(0.0f, 0.0f, 0.0f), 5.0f,
         1.0f, 0.8f, 0.0f, CPointLights::FOG_NONE, false);
@@ -1504,29 +1641,27 @@ void CWeapon::AddGunFlashBigGuns(CVector start, CVector dir)
 
 void CWeapon::AddGunshell(CEntity* shooter, CVector const& source, CVector2D const& direction, float size)
 {
-    ASSERT(shooter != nil);
-
-    if (shooter == nil)
+    if (!shooter)
         return;
 
     CVector dir(direction.x * -0.05f, direction.y * -0.05f, CGeneral::GetRandomNumberInRange(0.02f, 0.08f));
 
-    static CVector prevEntityPosition(0.0f, 0.0f, 0.0f);
+    int32 rot = CGeneral::GetRandomNumberInRange(0, 16);
+
+    static CVector lastShellPos(0.0f, 0.0f, 0.0f);
     CVector entityPosition = shooter->GetPosition();
 
-    CVector diff = entityPosition - prevEntityPosition;
+    CVector shooterPos = shooter->GetPosition();
+    CVector diff = shooterPos - lastShellPos;
 
     if (Abs(diff.x) + Abs(diff.y) + Abs(diff.z) > 1.5f)
     {
-        prevEntityPosition = entityPosition;
-
-        CParticle::AddParticle(PARTICLE_GUNSHELL_FIRST,
-            source, dir, nil, size, CGeneral::GetRandomNumberInRange(-20.0f, 20.0f));
+        lastShellPos = shooterPos;
+        CParticle::AddParticle(PARTICLE_GUNSHELL_FIRST, source, dir, nil, size, CRGBA(0, 0, 0, 0), rot, 0, 0, 0);
     }
     else
     {
-        CParticle::AddParticle(PARTICLE_GUNSHELL,
-            source, dir, nil, size, CGeneral::GetRandomNumberInRange(-20.0f, 20.0f));
+        CParticle::AddParticle(PARTICLE_GUNSHELL, source, dir, nil, size, CRGBA(0, 0, 0, 0), rot, 0, 0, 0);
     }
 }
 
@@ -1674,8 +1809,8 @@ void CWeapon::DoBulletImpact(CEntity* shooter, CEntity* victim, CVector* source,
 
                 if (victimPed)
                 {
-                    bool bKilledByVehicle = false;
-                    //if (shooter && victimPed->KillPedWithCar(shooter, 0.0f))
+                    bool bOut = false;
+                    if (shooter && victimPed->ShouldReactToAttack((CPed*)shooter, &bOut))
                         victimPed->ReactToAttack(shooter);
 
                     if (!victimPed->IsPedInControl() || victimPed->bIsDucking || victimPed->b1D9_8)

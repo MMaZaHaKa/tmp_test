@@ -1,0 +1,3982 @@
+------------------------- "entity_mp.cpp" -------------------------
+#include "common.h"
+#include "PlayerPed.h"
+#include "World.h"
+
+#include "multiplayer/natives/public.h"
+#include "multiplayer/net/packet.h"
+#include "multiplayer/elements/sVehicle.h"
+#include "multiplayer/MultiGame.h"
+
+int mp_lsn_EntityIsDead(lua_State* L) {
+	cMultiGame& Game = cMultiGame::Instance();
+	bool bIsDead = false;
+
+	sPed* pPed = nil;
+	if (lsc_isPlayerUserData(L, 1)) {
+		int32 nPlayerID = lsc_getPlayer(L, 1);
+		pPed = (sPed*)Game.GetEntityForHandle(nPlayerID, eElementID::MG_ELEMENT_PLAYER_PED_ID);
+	}
+	else {
+		pPed = (sPed*)lsc_get_entity(L, 1);
+	}
+
+	if (pPed == nil) {
+		bIsDead = true;
+	}
+	else if (pPed->HasCapability(sVehicle::Capability())) {
+		bIsDead = (pPed->GetSync().vehicle->m_nStatus == eEntityStatus::STATUS_WRECKED);
+	}
+	else if (pPed->HasCapability(sPlayer::Capability())) {
+		sElement* pPlayer = Game.GetEntityForHandle(pPed->GetOwner(), eElementID::MG_ELEMENT_PLAYER_PED_ID);
+		if (pPlayer)
+			bIsDead = (pPlayer->GetSync().ped->m_nHealth < 2);
+	}
+
+	lua_pushboolean(L, bIsDead);
+	return 1;
+}
+
+int mp_lsn_EntityPosition(lua_State* L) {
+	CVector pos(0.0f, 0.0f, 0.0f);
+	sElement* pElem = lsc_get_entity(L, 1);
+	if (pElem == nil) return 0;
+	if (pElem->HasCapability(sPlayer::Capability()))
+		pos = ((sPlayer*)pElem)->GetPosition();
+	else
+		pos = ((sElementPhysical*)pElem)->GetSync().ped->GetMatrix().GetPosition();
+	lsc_pushVuVector(L, pos);
+	return 1;
+}
+
+
+static const luaL_reg entity_lib[] = {
+	{"IsDead",   mp_lsn_EntityIsDead},
+	{"Position", mp_lsn_EntityPosition},
+	{NULL, NULL}
+};
+VALIDATE_LUA_LIB(entity_lib, (2 + 1), (2 + 1));
+
+void lscript_open_entity() {
+	cLWrapper& wrapper = cLWrapper::Instance();
+	wrapper.CreateGlobalLibrary(entity_lib, nil);
+}
+
+------------------------- "MultiGame.h" -------------------------
+#pragma once
+
+#include <vector>
+#include "common.h"
+#include "singletonManager.h"
+#include "leeds/base/stringt.h"
+#include "Entity.h"
+#include "multiplayer/net/NetSession.h"
+#include "multiplayer/net/packet.h"
+#include "multiplayer/net/public.h"
+#include "multiplayer/net/Adhoc.h"
+#include "multiplayer/InterestZone.h"
+#include "multiplayer/elements/sHalo.h"
+#include "multiplayer/elements/sElement.h"
+#include "multiplayer/elements/sWaypoint.h"
+#include "multiplayer/elements/sPlayer.h"
+#include "multiplayer/elements/sPed.h"
+#include "multiplayer/net/Peers.h"
+
+enum class eGameType {
+	DEATHMATCH = 0, // Liberty/Vice City Survivor
+	MULTIRACE,      // (TURISMO) Street Rage
+	DEFENDTHEBASE,  // (DTB) Protection Racket
+	CTF,            // (CAPTURETHEFLAG) LCS:Get Stretch   VCS:Taken For A Ride // same
+	TANK,           // Tanks for the Memories
+	HITPARADE,      // The hit list
+	SIXTYSECONDS,   // LCS:The wedding list   VCS:Grand Theft Auto // same
+#ifndef GTA_LIBERTY
+	HUNTERATTACK,   // Might Of The Hunter
+	FLAGBALL,       // Empire Takedown
+	VIP,            // Vip Rip
+#if 0 // beta from gxt
+	COLLECTTHEGOLD, // Collect The Gold
+	COPSANDROBBERS, // Cops And Robbers
+#endif
+#endif
+#ifdef MULTIGAME_SCM
+	SCM,            // main.scm
+#endif
+	NUM_MULIT_GAME_TYPES
+};
+
+enum class eGameLocation {
+#ifdef GTA_LIBERTY
+	IND_ZON = 0,             // Portland
+	COM_ZON = 1,             // Staunton Island
+	SUB_ZON = 2,             // Shoreside Vale
+#else
+	BEACH_LVL = 0,           // Right
+	MAINLAND_LVL,            // Left
+
+	// BEACH_LVL
+	VICE_POINT_ZON = 0,      // Vice Point
+	WASHINGTON_BEACH_ZON,    // Washington Beach
+	OCEAN_BEACH_ZON,         // Ocean Beach
+	PRAWN_ISLAND_ZON,        // Prawn Island
+	LEAF_LINKS_ZON,          // Leaf Links
+	STARFISH_ISLAND_ZON,     // Starfish Island
+	// MAINLAND_LVL
+	DOWNTOWN_ZON,            // Downtown
+	LITTLE_HAITI_ZON,        // Little Haiti
+	LITTLE_HAVANA_ZON,       // Little Havana
+	VICE_PORT_ZON,           // Viceport
+	ESCOBAR_INT_AIRPOIT_ZON, // Escobar Int. Airpoit
+	FORT_BAXTER_AIRBASE_ZON, // Fort Baxter Airbase
+#endif
+
+	NUM_MP_GAME_LOCATION     // LCS: 3, VCS: 12
+};
+
+enum class eGameCutscenePlayback {
+	ALWAYS_PLAY = 0,
+	DONT_PLAY = 1,
+	PLAY_ONCE = 2
+};
+
+enum class eRaceStyle {
+	RACE_NORMAL = 0,
+	RACE_QUADATHLON, // no laps
+	RACE_JETSKI, // CommercialPassed unlock
+};
+
+enum class eGameTeam {
+	TEAM_A = 0,
+	TEAM_B = 1,
+	MAX_TEAM_COUNT,
+};
+#define MP_TEAM_COUNT (static_cast<uint32>(eGameTeam::MAX_TEAM_COUNT))
+
+enum eTDMStyle {
+	FFA = 0, // free for all
+	GANG_WAR
+};
+// or use cMultiGame::IsTeamGame()
+#define FREE_MODE (TheMPGame.eTDMStyle == eTDMStyle::FFA) // 0 [1 generic gang team]
+#define GANG_MODE (TheMPGame.eTDMStyle == eTDMStyle::GANG_WAR) // 1 [2 gang team]
+
+//struct tGangDefPSP { // orig psp struct
+//	const char* name;
+//	uint32 nUnlockLevel;
+//};
+struct tGangDef {
+	char name[5];
+	uint8 nUnlockLevel;
+};
+
+enum eLocationScenarioType // [gametype][gamelocation] = num scenario/races
+{
+	ST_MULTIRACE_CTF_SCORE_0 = 0,
+	ST_MULTIRACE_CTF_SCORE_1,
+	ST_MULTIRACE_CTF_SCORE_2,
+	ST_DEFENDTHEBASE,
+	ST_CTF,
+	ST_TANK,
+	ST_SIXTYSECONDS,
+	ST_HUNTERATTACK,
+	ST_FLAGBALL,
+	ST_VIP,
+
+	MAX_SCENARIO_NUMS_TYPES
+};
+
+enum eElementID
+{
+	// createPlayerAt, creation sequence
+	MG_ELEMENT_PLAYER_ID = 0,
+	MG_ELEMENT_PLAYER_PED_ID,
+};
+
+#ifndef GTA_LIBERTY
+class cGameZoneInfo { // radar red zone
+public:
+	CRectLeeds* aActivityZonesRects;
+	int32 countActivityZones;
+	cGameZoneInfo(int32 level); // 0 beachzon, 1 mainland startgame
+	~cGameZoneInfo();
+	bool IsPointInActivityZone(CVector2D pos);
+	void DrawActivityZonesOnRadar(void);
+	void InitialiseActivityZones(int32 level);
+};
+#endif
+
+#define MP_MAX_GANGS       (10)
+#ifdef GTA_LIBERTY
+#define MP_MAX_RACE_TRACKS (7)
+#endif
+#define MP_MAX_RACE_LAPS   (8)
+#define MP_MAX_CTF_SCORE   (10)
+
+extern tGangDef gMPGangDefs[MP_MAX_GANGS];
+#ifndef GTA_LIBERTY
+extern int32 gMPGangDefsNetModelListIndices[MP_MAX_GANGS];
+extern int32 gMPScenarioNumsTable[MAX_SCENARIO_NUMS_TYPES][static_cast<int32>(eGameLocation::NUM_MP_GAME_LOCATION)]; // also RaceTrackNums
+#endif
+extern bool gMPCutsceneHasPlayed[7];
+
+
+class cEventStack {
+private:
+	int32* m_pData;
+	int32 m_nSize;
+	int32 m_nIndex;
+public:
+	cEventStack();
+	~cEventStack();
+
+	void push(int32 id);
+	int32 pop();
+	bool isEmpty();
+	void reset();
+	void clear();
+};
+
+class cMultiGame
+{
+private:
+	static cMultiGame msInstance;
+public:
+	static uint8 s_nPlayerModelIndex;
+	static eGameTeam s_nSelectedTeam;
+
+	uint8 m_aPlayerID[MP_MAX_NUM_PEERS];
+	uint8 m_nDefendingTeamID;
+	bool m_bUpdateGameTime;
+	bool m_bTimeHasSync;
+	bool m_bIsRemovingPeer;
+	bool m_bShowingCommentary;
+	bool m_bIsRunning;
+	//int8 m_pad0[2];
+	int32 m_nTargetPlayer;
+	eGameType m_GameType;
+	eGameLocation m_GameLocation;
+	int32 m_nScoreLimit;
+	int32 m_nTimeLimit;
+	uint8 m_nAmbientCarBank;
+	uint8 m_nAmbientPedBank;
+	//int8 m_pad1[2];
+	int32 m_nScoreCTFLimit;
+	int32 m_nCashTarget;
+
+	// Flags A
+	union
+	{
+		struct
+		{
+			uint32 bPowerUpOn : 1;
+			uint32 eTDMStyle : 1;  // eTDMStyle // 0 - free for all, 1 - Gang War  bIsGangWar
+			uint32 bRacePowerUpOn : 1;
+			uint32 bBit_8 : 1;
+			uint32 bRaceRevr : 1;
+			uint32 bBit_20 : 1;
+			uint32 bIsVipTeamTeam2 : 1;
+			uint32 bBit_80 : 1;
+		};
+		uint32 m_nFlags;
+	};
+
+	uint8 m_nScenarioOrRaceTrackID;
+	//int8 m_pad2[1];
+	uint16 m_nRaceCarID;
+
+	// Flags B (Cutscene)
+	union
+	{
+		struct
+		{
+			uint8 ePlayIntroCutscene : 3; // eGameCutscenePlayback
+			uint8 b38_8 : 1;
+			uint8 b38_10 : 1;
+			uint8 b38_20 : 1;
+			uint8 b38_40 : 1;
+			uint8 bCutscenePlayed : 1;
+
+		};
+		uint8 m_nCutsceneFlags;
+	};
+
+	uint8 m_Team1GangID;
+	uint8 m_Team2GangID;
+	uint8 field_3B;
+	uint16 m_nTankModelID;
+#ifdef GTA_LIBERTY
+	//int8 m_padLcs[2];
+#else
+	uint16 m_nHunterModelID;
+#endif
+	int32 m_nTimeMinutes;
+	int32 m_nTimeSeconds;
+	uint32 m_nTimeSec;
+	uint32 m_nTimeCentiSec;
+	uint32 m_nElapsedMs;
+	int32 m_nLagValue;
+	uint16 m_nUpdateSendTime; // recheck, ctor -1, probably -1/u16max
+	//int8 m_pad4[2];
+	int32 m_nWaitUnk;
+	int32 m_nWaitHeartBeat;
+	cNetSession* m_pNetSession;
+	std::map<CEntity*, sElement*> m_EntMap;
+	cInterestZoneManager m_ZoneManager;
+	//int8 m_pad5[3];
+	bool m_bTeamEveryoneIn;
+	//int8 m_pad6[3];
+	uint32 field_84;
+	uint32 m_nCurTime;
+	bool m_bHasSuspended;
+	bool m_bIsNeedPrepareModels;
+#ifdef GTA_LIBERTY
+	std::vector<sPeerState*> m_vPlayers; // simplify
+#endif
+#ifndef GTA_LIBERTY
+	bool m_bIsServerReadyToGo;
+	//int8 m_pad8[1];
+	CVector m_nFlagBallPosition;
+#endif
+	uint16 m_nElementsIDs;
+	//int8 m_pad9[2];
+	std::map<int32, cPacketDispatcherBase*> m_tPacketsEventsCB; // <pcktID,pcktCallData>
+	// pad
+	sWaypoint m_WaypointManager;
+	// pad
+	sHalo m_haloManager;
+#ifndef GTA_LIBERTY
+	CObject* m_pLuaObject; // MI_435_briefcase
+#endif
+	float m_fTimeStep;
+	uint8 field_E8;
+	bool m_bIsConnected;
+	// pad
+	uint32 m_nAccTimeStep;
+	float m_fConnWaitTime;
+	int32 m_anTeamScore[MP_TEAM_COUNT];
+	cEventStack* m_pEventStack;
+	int32 m_anTeamTimer[MP_TEAM_COUNT];
+	bool m_abTeamTimerEnabled[MP_TEAM_COUNT];
+	// pad[2]
+	int32 field_10C;
+	int32 field_110;
+	uint8 field_114;
+	uint8 m_nMaskCutsceneSync;
+	// pad
+#ifndef GTA_LIBERTY
+	cGameZoneInfo* m_pGameZoneInfo;
+	//int8 m_pad10[4];
+	CVector m_vecPlayerCreationQueuedPosition;
+	bool m_bIsPlayerCreationQueued;
+	int8 m_nVipPeerID; // id u16
+#endif
+
+
+public:
+	cMultiGame();
+	~cMultiGame();
+
+	void UpdateReceive();
+	void UpdateSend();
+	void SetSuspend();
+	void PrepareModels();
+	bool Connect();
+	bool PerformInitialConnection();
+#ifdef GTA_LIBERTY
+	int32 GetNumberOfPeersConnected();
+#endif
+	uint16 AdjustSendTime(uint16 time, uint16 nPeerID);
+	void OnAckRecv(uint16 nPeerID); // lcs only
+#ifndef GTA_LIBERTY
+	void UpdatePlayerLatency(uint8 nPeerID, int32 latencyMs);
+#endif
+	bool IsLocalPlayer(int32 id);
+	bool IsSameGroup(int32 a, int32 b);
+	sPlayer* GetPlayer(int32 nPeerID); // MG_ELEMENT_PLAYER_ID
+	sPed* GetPlayerPed(int32 nPeerID); // MG_ELEMENT_PED_ID
+	bool IsPlayerConnected(int32 id);
+	void SetPlayerName(const char* name);
+	const char* GetPlayerName(int32 id);
+	void GetLocalPlayerName(base::string& outName);
+	const char* GetGangName(uint16 id);
+	const char* GetGangNameForEntity(uint16 id);
+	int32 GetPlayerTeamID(int32 id);
+	bool IsAnyTeamEmpty();
+	bool GetCutsceneSkipEnabled();
+	void SetGameType(eGameType type);
+	eGameType GetGameType();
+	void SetGameLocation(eGameLocation location);
+	eGameLocation GetGameLocation();
+	void SetScoreLimit(int32 limit);
+	int32 GetScoreLimit();
+	void SetTimeLimit(int32 limit);
+	int32 GetTimeLimit();
+	void SetCTFScoreLimit(int32 limit);
+	int32 GetCTFScoreLimit();
+	void SetCashTarget(int32 target);
+	int32 GetCashTarget();
+	void SetTeam1GangID(uint8 id);
+	uint8 GetTeam1GangID();
+	void SetTeam2GangID(uint8 id);
+	uint8 GetTeam2GangID();
+	CRGBA* GetColor(int32 id); // CRGBA* GetColorByTeamID(int32 id);
+	CRGBA* GetBlipColor(int32 id);
+	CRGBA* GetTeamColor(int32 id);
+	CRGBA* GetPlayerColor(int32 id);
+	void SyncPlayerDead(CEntity* ent);
+	void SyncPlayerDead(uint8 id);
+	void SendMessage(const net::pckt_base& packet, int destID);         // don't use it for destID LocalPlayerID
+	void SendMessagePriority(const net::pckt_base& packet, int destID); // don't use it for destID LocalPlayerID
+	sElement* GetEntityForHandle(int32 nPeerID, int16 id); // nPeerID 0 (local): id 0 (sPlayer), id 1 (sPed)
+	sElement* FindElement(int16 nPeerID, int32 nOwner, int16 nElemID);
+	sVehicle* FindVehicle(int16 nPeer, int16 nDriverID);
+	template<typename T = struct sElement*>
+	T GetElementFromEntity(CEntity* entity) {
+#ifdef FIX_BUGS
+		if (entity == nil) return nil;
+#endif
+
+		auto it = m_EntMap.find(entity);
+		return (it != m_EntMap.end()) ? static_cast<T>(it->second) : nil;
+	}
+#ifdef GTA_LIBERTY
+	void SendTransferEntity(sElement* elem);
+	void SendDemandEntityMsg(sElement* elem);
+	void SendTransferEntityMsg(sElement* elem, int16 id);
+#else
+	bool TransferEntity(sElement* elem);
+	void SendDemandEntityMsg(sElement* elem);
+	bool SendTransferEntityMsg(sElement* elem, int16 id);
+#endif
+	void Nop1();
+	bool IsElementExists(int16 nPeerID, sElement* elem);
+	void RegisterPacket(int32 packet_id, cPacketDispatcherBase* pDispatcher);
+#if !defined(FINAL) && !defined(MASTER)
+	void PrintRegisteredPackets(); // custom
+#endif
+	void LoadScene(); // vcs
+#ifndef GTA_LIBERTY
+	uint32 GetPlayersCount();
+#endif
+	int32 GetNumberOfVehicles();
+	void UpdateTime();
+	int32 GetTimeMinutes();
+	int32 GetTimeSeconds();
+	void SetTimeMinutes(int32 value);
+	void SetTimeSeconds(int32 value);
+	void SetGameElapsedMs(uint32 value);
+	uint32 GetGameElapsedMs();
+	bool IsGameTimeUp();
+	void SetTargetPlayer(int32 player, bool send);
+	int32 GetTargetPlayer();
+	int32 GetSpawnPointFromPlayer(int32 id);
+	void SetDefendingTeamID(uint8 id);
+	uint8 GetDefendingTeamID();
+	bool HasPlayerJoinedGame(uint8 id);
+	void SetPlayerSpawned(int32 id);
+	void SetCutscenePlaying(int32 id);
+	int32 GetSyncedCarCount();
+	void RemovePlayerFromGame(int32 id);
+#ifdef GTA_LIBERTY
+	int32 CreateObjectAtPos(int16 index, float posX, float posY, float posZ);
+	void AvoidObjectCleanup(int32 ref);
+	void UpdateObjectHeading(int32 ref, float rot);
+#else
+	bool CreateLuaObject(int32 index, CVector pos);
+	bool DestroyLuaObject();
+	void RequestPlayerCreation(CVector pos);
+	void ShowMenu();
+#endif
+#ifdef GTA_LIBERTY
+	void UpdateZonePeers();
+#else
+	void UpdateZonePeersTimeouts();
+	void UpdateZonePeersSync();
+#endif
+	void RegisterEntity(sElement* elem);
+	void RemoveElement(sElement* elem);
+	void AttachEntity(sElement* elem, CEntity* entity);
+	uint16 GetNextElementID();
+	void SendTransferPacket(sElement* elem, int8 to);
+	void FireMessageHandler(net::pckt_base& packet, int sender, uint16 time, bool fromLocalGame); // NO ID, entry point to dispatcher
+	void OnTransferEntity(net::pckt_transfer_entity& packet, int sender, uint16 time, bool fromLocalGame); // 17
+	void OnGameStateChange(net::pckt_game_state& packet, int sender, uint16 time, bool fromLocalGame); // 14
+	void DiscardModels();
+	void RestoreModels();
+	void LoadGameModels();
+	void LoadBaseModels();
+	static void OnPlayerKill(net::pckt_player_kill& packet, int sender, uint16 time, bool fromLocalGame); // 3
+	void Open();
+	void Close();
+#ifndef GTA_LIBERTY
+	void LoadMultiraceGameTypeModels();
+	void LoadDefendTheBaseGameTypeModels();
+	void LoadMultiraceGameTypeCtf1Models(); // rename?
+	void LoadCtfGameTypeModels(); // inlined
+#endif
+#ifdef GTA_LIBERTY
+	bool IsLocalElement(sElement* pElement);
+#else
+	bool IsElementExistsForPeer(uint8 nPeerID, sElement* pElement);
+#endif
+
+	// inlined
+#ifndef GTA_LIBERTY
+	inline cGameZoneInfo* GetGameZoneInfo() { return m_pGameZoneInfo; }
+	inline void SetGameZoneInfo(cGameZoneInfo* info) { m_pGameZoneInfo = info; }
+	inline CVector GetFlagBallPosition() { return m_nFlagBallPosition; }
+	inline void SetFlagBallPosition(CVector pos) { m_nFlagBallPosition = pos; }
+	inline bool GetIsServerReadyToGo() { return m_bIsServerReadyToGo; }
+	inline void SetIsServerReadyToGo(bool ready) { m_bIsServerReadyToGo = ready; }
+	inline void SetPlayerCreationQueued(bool q) { m_bIsPlayerCreationQueued = q; }
+	inline bool GetPlayerCreationQueued() { return m_bIsPlayerCreationQueued; }
+	inline void SetPlayerCreationQueuedPosition(CVector pos) { m_vecPlayerCreationQueuedPosition = pos; }
+	inline CVector GetPlayerCreationQueuedPosition() { return m_vecPlayerCreationQueuedPosition; }
+#endif
+
+	inline bool IsOpen() { return m_pNetSession != nil && m_pNetSession->m_netListen.m_nPdpID >= 0; }
+	inline uint16 LocalPlayerID() { return m_pNetSession->m_nSelfPeerID; }
+	inline bool IsElementOwnerLocalPlayer(sElement* elem) { assert(elem); return elem->GetOwner() == LocalPlayerID(); };
+	uint32 inline GetCurTime() { return m_nCurTime; }
+
+#ifdef GTA_LIBERTY
+	inline sPeerState* GetPeerAt(uint32 id) { return m_vPlayers.at(id); }
+	inline uint32 GetPlayersCount() { return (uint32)m_vPlayers.size(); }
+	inline std::vector<sPeerState*>& GetPlayersList() { return m_vPlayers; }
+#endif
+
+	inline void RemoveEntity(sElement* pElement) {
+		if (pElement == nil)
+			return;
+
+		CEntity* pEntity = pElement->GetEntity();
+		if (pEntity != nil)
+			m_EntMap.erase(pEntity);
+//#ifdef DEBUG_MULTIGAME
+//		else {
+//			debug("!pEntity -> RemoveEntity(0x%p)\n", pElement);
+//		}
+//#endif
+	}
+
+	inline void DisposeEntity(CEntity* pEntity) {
+		if (pEntity == nil) return;
+		sElement* pElement = GetElementFromEntity(pEntity);
+		if (pElement) {
+			AttachEntity(pElement, nil); // nil -> delete in m_vEntList
+			pElement->SetEntity(nil); // prevent delete native Entity in sElement dtor
+			delete pElement;
+		}
+//#ifdef DEBUG_MULTIGAME
+//		else {
+//			debug("!pElement -> DisposeEntity(0x%p)\n", pEntity);
+//		}
+//#endif
+	}
+
+#ifdef DEBUG_MULTIGAME
+	inline void DumpEntities() {
+		debug("map size = %zu\n", m_EntMap.size());
+		for (const auto& pair : m_EntMap) {
+			debug("    map[0x%p] -> sElement 0x%p\n", pair.first, pair.second);
+		}
+	}
+#endif
+
+	inline cInterestZone* GetElementOwnerZone(sElement* pElement) { return pElement ? m_ZoneManager.GetZoneByPeer(pElement->GetOwner()) : nil; }
+
+	//// our native alias
+	//inline sPed* FindPlayerPedMG() { return GetPlayerPed(LocalPlayerID()); }
+	//inline sPlayer* FindPlayerInfoMG() { return GetPlayer(LocalPlayerID()); }
+	//inline cInterestZone* FindPlayerZoneMG() { return m_ZoneManager.GetZoneByPeer(LocalPlayerID()); } // -1?
+
+	inline void SetTeamGameTime(int32 nTeamID, int32 time) { m_anTeamTimer[nTeamID] = time; }
+
+	inline static cMultiGame& Instance()
+	{
+		return msInstance;
+		//if (!msInstance)
+		//	msInstance = new cMultiGame;
+		//return *msInstance;
+	}
+};
+
+#define TheMPGame (cMultiGame::Instance())
+
+void* allocFunc(uint32 size);
+void deleteFunc(void* buff);
+
+// our native alias (custom helpers)
+inline sPed* FindPlayerPedMG() { return cMultiGame::Instance().GetPlayerPed(cMultiGame::Instance().LocalPlayerID()); }
+inline sPlayer* FindPlayerInfoMG() { return cMultiGame::Instance().GetPlayer(cMultiGame::Instance().LocalPlayerID()); }
+inline cInterestZone* FindPlayerZoneMG() { return cMultiGame::Instance().m_ZoneManager.GetZoneByPeer(cMultiGame::Instance().LocalPlayerID()); } // -1?
+#ifdef GTA_LIBERTY
+inline sPeerState* FindPlayerPeerMG() { todo from netsession }
+#else
+inline sPeerState* FindPlayerPeerMG() { PeerManager.GetSelfPeer(); }
+#endif
+
+int32 FindPlayerHostID();
+int32 FindPlayerID();
+
+#ifndef GTA_PSP
+double mp_time_now_d();
+#endif
+
+struct cNetConfig {
+public:
+	// SystemParam
+	std::string sNickName;  // AdHoc and system nickname  SCE_NET_ADHOCCTL_NICKNAME_LEN
+	bool bIsDynamicName;
+	bool bMACNickName;
+	std::string sMACAddress;
+
+	// Networking
+	// (relay server) \/
+	bool bPtpPdpDedicatedEmu; // revcs experimental pdp ptp connection from dedicated aemu interface (anti cgnat) spread OPCODE_CHAT --mazahaka
+	int nPtpPdpDedicatedEmuChannel; // room by product id
+	bool bPtpPdpDedicatedEmuChatChannel;
+	bool bEnableAdhocServer;
+	std::string sProAdhocServer;
+	bool bIsDynamicProAdhocServerAddr;
+	std::vector<std::string> proAdhocServerList;
+	std::string sInfrastructureDNSServer;
+	std::string sInfrastructureUsername;  // Username used for Infrastructure play. Different restrictions.
+	bool bInfrastructureAutoDNS;
+	bool bAllowSavestateWhileConnected;  // Developer option, ini-only. No normal users need this, it's always wrong to save/load state when online.
+	bool bAllowSpeedControlWhileConnected;  // Useful in some games but not recommended.
+
+	bool bEnableWlan;
+	std::map<std::string, std::string> mHostToAlias;  // Local DNS database stored in ini file
+
+	bool bEnableUPnP;
+	bool bUPnPUseOriginalPort;
+	bool bForcedFirstConnect;
+	int iPortOffset;
+	int iMinTimeout;
+	int iWlanAdhocChannel;
+
+	bool bEnableNetworkChat;
+
+	cNetConfig();
+	void Init(); // after read from ini
+};
+
+extern cNetConfig g_Config;
+
+
+// TODO: figure out the location for this color structure
+struct CABGR {
+	uint8 alpha;
+	uint8 blue;
+	uint8 green;
+	uint8 red;
+};
+
+// TODO: figure out the location for those global variables
+extern bool gbMP_DrawPauseScreen; // gMultiplayerDrawPauseScreen
+extern bool gbMP_DrawPauseScreenNoBox; // gMultiplayerDrawPauseScreenNoBox
+extern bool gbMP_RenderHudExtras;
+extern bool gbMP_HudShowHelp;
+extern bool gbMultiplayerSplash;
+extern uint8 gnMP_PauseScreenSelection;
+extern bool gMultiplayerSuperBrakeOnPause; // declared in main.h
+// defined in Script
+extern bool gDeveloperFlag;
+extern bool gbMP_StartingScriptsFromLua;
+extern bool gbMP_DrawHudCars;
+extern bool gbMP_RenderNativeEntities; // draw hiden entitys in MG
+
+extern bool gIsMultiplayerGame;
+extern CVector gVectorSetInLua;
+
+extern bool gMultiplayerCheat1;
+extern bool gMultiplayerCheat2;
+extern bool gMultiplayerCheat3;
+extern bool gMultiplayerCheat4;
+
+extern bool gbIsUsingLUASource; // non compiled lua (.LUA)
+
+extern CVector gVecForSinglePlayerScript;
+
+#ifdef DEBUG_MULTIGAME_IMPROVEMENTS
+// its for assert element lifetime // recv - CORELOOP(create) - send - render
+// if create element after send, in render, its miss sending creation full delta sync by time m_nLastSentFrame in cInterestZone::SendGameState
+// in new frame (after render creation) start new frame time, and 1st new element sync now its delta (without create bit), -> crash peer
+extern bool gAllowCreateElement;
+#endif
+
+#ifdef DEBUG_MULTIGAME
+// 0.013 - 0.036 // lag 0.327
+#define MG_LAG_START(id) auto _start_time_##id = std::chrono::steady_clock::now()
+#define MG_LAG_END(id, desc, max) do { \
+    auto _end_time = std::chrono::steady_clock::now(); \
+    auto _dt = std::chrono::duration<double>(_end_time - _start_time_##id).count(); \
+    if (_dt > max) { \
+        SetConsoleColor(0); printf("[%s] LAG detected: %.3f seconds\n", desc, _dt); SetConsoleColor(6); \
+    } \
+} while(0)
+#define TIMER_START(id) auto _start_time_##id = std::chrono::steady_clock::now()
+#define TIMER_END(id, desc) do { \
+    auto _end_time = std::chrono::steady_clock::now(); \
+    auto _dt = std::chrono::duration<double>(_end_time - _start_time_##id).count(); \
+    printf("[%s] Time: %.5f seconds\n", desc, _dt); \
+} while(0)
+#else
+#define MG_LAG_START(id)
+#define MG_LAG_END(id, desc, max)
+#endif
+
+#ifdef DEBUG_MULTIGAME
+void DebugMenuExecLuaInput();
+uint8* DebugLoadPSPDump(const char* path, int32* nOutSize);
+void DebugRebasePSPDump(uint8* dump, uint32 nSize, uint32 nAddr);
+uint8* DebugFixupPSPDump(uint8* dump, uint32 nSize, uint32 nAddr);
+void DebugFreePSPDump(uint8* dump);
+#endif
+
+extern int32 gMPNetDebugLogLevel;
+#if defined(DEBUG_MULTIGAME) && !defined(MASTER)
+// gui
+extern int32 gMPDebugPrintLevel;
+void MPPrintDebugStuff();
+#endif
+
+const char* GetElementStringType(sElement* pElement);
+const char* GetPhysicalMGStringType(cPhysicalMG* pPhysical);
+uint32 GetSyncSizeByElement(sElement* pElement); // sizeof
+
+uint8 GetLevelOfCompleteness();
+bool IsCarAllowedInMultiplayer(int32 min, bool mode);
+void mp_regiter_packets();
+void loadWeapons();
+void mp_register_waypoint_packets(sWaypoint* pWaypointManager);
+
+void ClearMultiplayerSplashScreen(); // Render2d funcs addr block
+bool MultiplayerSplashScreenOn();
+
+------------------------- "sAutomobile.h" -------------------------
+#pragma once
+
+#ifdef GTA_LIBERTY
+#include "multiplayer/elements/sVehicle.h"
+#else
+#include "multiplayer/elements/sAutomobileBase.h"
+#endif
+#include "Automobile.h"
+
+class CObject;
+
+enum eAutomobileSync
+{
+	MP_PKTD_AUTO_EQUAL                 = 0,
+	MP_PKTD_AUTO_DAMAGE                = BIT(0),  // Damage
+	//MP_PKTD_AUTO_DOOR_ANGLE_0          = BIT(1),  // Doors[0].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_1          = BIT(2),  // Doors[1].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_2          = BIT(3),  // Doors[2].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_3          = BIT(4),  // Doors[3].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_4          = BIT(5),  // Doors[4].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_5          = BIT(6),  // Doors[5].m_fAngle
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_0 = BIT(7),  // Doors[0].m_fAngVel
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_1 = BIT(8),  // Doors[1].m_fAngVel
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_2 = BIT(9),  // Doors[2].m_fAngVel
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_3 = BIT(10), // Doors[3].m_fAngVel
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_4 = BIT(11), // Doors[4].m_fAngVel
+	//MP_PKTD_AUTO_DOOR_ANGLE_VELOCITY_5 = BIT(12), // Doors[5].m_fAngVel
+	MP_PKTD_AUTO_AUTOBASE              = BIT(13), // sAutomobileBaseSync
+	MP_PKTD_AUTO_CAR_GUN_LR            = BIT(14), // m_fCarGunLR
+	MP_PKTD_AUTO_FULL                  = -1,      // full diff
+};
+
+enum eDamageSync
+{
+	MP_PKTD_DAM_EQUAL                = 0,
+	MP_PKTD_DAM_WHEEL_DAMAGE_EFFECT  = BIT(0), // m_fWheelDamageEffect
+	MP_PKTD_DAM_WHEEL_STATUS_LEFT    = BIT(1), // m_wheelStatus[CARWHEEL_FRONT_LEFT], m_wheelStatus[CARWHEEL_REAR_LEFT]
+	MP_PKTD_DAM_WHEEL_STATUS_RIGHT   = BIT(2), // m_wheelStatus[CARWHEEL_FRONT_RIGHT], m_wheelStatus[CARWHEEL_REAR_RIGHT]
+	MP_PKTD_DAM_DOOR_STATUS_BON_BOOT = BIT(3), // m_doorStatus[DOOR_BONNET], m_doorStatus[DOOR_BOOT]
+	MP_PKTD_DAM_DOOR_STATUS_FRONT    = BIT(4), // m_doorStatus[DOOR_FRONT_LEFT], m_doorStatus[DOOR_FRONT_RIGHT]
+	MP_PKTD_DAM_DOOR_STATUS_REAR     = BIT(5), // m_doorStatus[DOOR_REAR_LEFT], m_doorStatus[DOOR_REAR_RIGHT]
+	MP_PKTD_DAM_LIGHT_STATUS         = BIT(6), // m_lightStatus
+	MP_PKTD_DAM_PANEL_STATUS         = BIT(7), // m_panelStatus
+	MP_PKTD_DAM_FULL                 = -1,     // full diff
+};
+
+struct sDamageManager {
+	float m_fWheelDamageEffect;
+	uint8 m_wheelStatus[NUM_CARWHEELS]; // eWheelStatus // index eCarWheel
+	uint8 m_doorStatus[NUM_DOORS];      // eDoorStatus  // index eDoors
+	bool m_bSmashedDoorDoesntClose;          // unshure, probably pad
+	uint8 m_engineStatus;   // eEngineStatus // unshure, probably pad
+	uint32 m_lightStatus;   // eLightStatus
+	uint32 m_panelStatus;   // ePanelStatus
+
+	sDamageManager();
+	sDamageManager(CDamageManager* damage); // inlined
+	sDamageManager(const sDamageManager& other);
+
+	bool Compare(const sDamageManager& other);
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+	inline void ResetDamageStatus() { memset(this, 0, sizeof(sDamageManager)); }
+	inline void SetDoorStatus(eDoors door, eDoorStatus status) { m_doorStatus[door] = status; }
+	inline eDoorStatus GetDoorStatus(eDoors door) { return (eDoorStatus)m_doorStatus[door]; }
+	inline void SetPanelStatus(int32 panel, uint32 status) { m_panelStatus = dpb(status, panel * 4, 4, m_panelStatus); }
+	inline int32 GetPanelStatus(int32 panel) { return ldb(panel * 4, 4, m_panelStatus); }
+	inline void SetWheelStatus(eCarWheel wheel, eWheelStatus status) { m_wheelStatus[wheel] = status; }
+	inline eWheelStatus GetWheelStatus(eCarWheel wheel) { return (eWheelStatus)m_wheelStatus[wheel]; }
+};
+
+#ifdef GTA_LIBERTY
+struct sAutomobileSync : sVehicleSync
+#else
+struct sAutomobileSync : sAutomobileBaseSync
+#endif
+{
+public:
+	sDamageManager Damage;
+	float m_fCarGunLR;
+	int32 field_30C;
+
+	sAutomobileSync();
+	sAutomobileSync(CAutomobile* pAutomobile);
+	sAutomobileSync(const sAutomobileSync& other);
+	~sAutomobileSync() override;
+
+	bool Compare(const sAutomobileSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_AUTOMOBILE; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tAutomobileSyncsDeltas
+{
+	uint32 nAutomobileDiff; // eAutomobileSync
+	uint32 nDamageDiff;     // eDamageSync
+	tAutomobileBaseSyncsDeltas tAutomobileBaseDiff;
+
+	inline void SetEqual()
+	{
+		tAutomobileBaseDiff.SetEqual(); // useless
+		//nAutomobileDiff = eAutomobileSync::MP_PKTD_AUTO_EQUAL;
+		//nDamageDiff = eDamageSync::MP_PKTD_DAM_EQUAL;
+		memset(this, eAutomobileSync::MP_PKTD_AUTO_EQUAL, sizeof(tAutomobileSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tAutomobileBaseDiff.SetDifference(); // useless
+		//nAutomobileDiff = eAutomobileSync::MP_PKTD_AUTO_FULL;
+		//nDamageDiff = eDamageSync::MP_PKTD_DAM_EQUAL;
+		memset(this, static_cast<uint32>(eAutomobileSync::MP_PKTD_AUTO_FULL), sizeof(tAutomobileSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tAutomobileSyncsDeltas) == 40, "sizeof(tAutomobileSyncsDeltas)");
+#pragma pack(pop)
+
+
+#ifdef GTA_LIBERTY
+class cAutomobileMG : public cVehicleMG
+#else
+struct cAutomobileMG : public cAutomobileBaseMG
+#endif
+{
+public:
+
+	cAutomobileMG(sElement* elem);
+
+	~cAutomobileMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+	void AddDamagedVehicleParticles(void);
+};
+
+#ifdef GTA_LIBERTY
+struct sAutomobile : sVehicle
+#else
+struct sAutomobile : sAutomobileBase
+#endif
+{
+public:
+	sDamageManager Damage;
+	float m_aSuspensionSpringRatio[4];
+	uint32 m_nHandlingFlags;
+
+	sAutomobile();
+	sAutomobile(CAutomobile* pAutomobile);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sAutomobile::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sAutomobile() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_AUTOMOBILE; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void SetupModel() override;
+
+	// Automobile main
+	void CompareSyncState(sAutomobileSync* pSync, sAutomobileSync* pLastSync, uint32 nDelta, tAutomobileSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sAutomobileSync* pSync, tAutomobileSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sAutomobileSync* pSync, sAutomobileSync* pLastSync, uint32 nDelta);
+
+	// Damage
+	uint8 CompareDamageSyncState(sDamageManager* pSync, sDamageManager* pLastSync);
+	void PerformWriteDamageSync(sWriteSyncStream* pSyncStream, sDamageManager* pSync, uint8 nDiffMask);
+	void ReadDamageSyncFromStream(sReadSyncStream* pSyncStream, sDamageManager* pOutSync);
+
+	void SetupDamage();
+	void Fix();
+	void SetPanelDamage(sAutomobileSync* pSync, eCarNodes component, ePanels panel);
+	void SetBumperDamage(sAutomobileSync* pSync, eCarNodes component, ePanels panel);
+	void SetDoorDamage(sAutomobileSync* pSync, eCarNodes component, eDoors door);
+	CObject* SpawnFlyingComponent(eCarNodes component, uint32 type, int32 unused, CVector vecMoveSpeed, CVector vecTurnSpeed, bool bRenderScorched);
+};
+
+------------------------- "sAutomobileBase.h" -------------------------
+#pragma once
+
+#include "multiplayer/elements/sVehicle.h"
+#include "Automobile.h"
+
+#ifndef GTA_LIBERTY
+enum eAutomobileBaseSync
+{
+	MP_PKTD_AUTOBASE_EQUAL                 = 0,
+	MP_PKTD_AUTOBASE_VEHICLE               = BIT(0),  // sVehicleSync
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_0          = BIT(1),  // Doors[0].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_1          = BIT(2),  // Doors[1].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_2          = BIT(3),  // Doors[2].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_3          = BIT(4),  // Doors[3].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_4          = BIT(5),  // Doors[4].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_5          = BIT(6),  // Doors[5].m_fAngle
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_0 = BIT(7),  // Doors[0].m_fAngVel
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_1 = BIT(8),  // Doors[1].m_fAngVel
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_2 = BIT(9),  // Doors[2].m_fAngVel
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_3 = BIT(10), // Doors[3].m_fAngVel
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_4 = BIT(11), // Doors[4].m_fAngVel
+	MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_5 = BIT(12), // Doors[5].m_fAngVel
+	MP_PKTD_AUTOBASE_HYDRAULIC_STATE       = BIT(13), // m_hydraulicState
+	MP_PKTD_AUTOBASE_FULL                  = -1,      // full diff
+};
+#define MP_PKTD_AUTOBASE_DOOR_ANGLE_MASK(doorIndex) (BIT(1) << (doorIndex))
+#define MP_PKTD_AUTOBASE_DOOR_ANGLE_VELOCITY_MASK(doorIndex) (BIT(7) << (doorIndex))
+
+struct sDoor {
+	float m_fMaxAngle;
+	float m_fMinAngle;
+	// direction of rotation for air resistance
+	int8 m_nDirn;
+	// axis in which this door rotates
+	int8 m_nAxis;
+	int8 m_nDoorState; // eDoorState
+	int8 field_B; // pad
+
+	sDoor()
+	{
+		m_nDirn = 0;
+		m_fMaxAngle = 0.0f;
+		m_fMinAngle = 0.0f;
+		m_nAxis = 0;
+#ifdef FIX_BUGS
+		m_nDoorState = eDoorState::DOORST_SWINGING;
+#endif
+	}
+
+	inline void Init(float minAngle, float maxAngle, int8 dir, int8 axis)
+	{
+		m_fMinAngle = minAngle;
+		m_fMaxAngle = maxAngle;
+		m_nDirn = dir;
+		m_nAxis = axis;
+	}
+};
+
+struct sDoorSync {
+	float m_fAngle;
+	float m_fPrevAngle;
+	float m_fAngVel;
+	uint8 field_C[4]; // pad
+	CVector m_vecSpeed;
+
+	sDoorSync();
+	sDoorSync(const sDoorSync& other);
+
+	bool Compare(const sDoorSync& other);
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+
+struct sAutomobileBaseSync : sVehicleSync
+{
+public:
+
+	uint16 m_hydraulicState; // bug, not sync
+	uint8 field_222[14]; // pad
+	sDoorSync Doors[NUM_DOORS];
+
+	sAutomobileBaseSync();
+	sAutomobileBaseSync(CAutomobile* pAutomobile);
+	sAutomobileBaseSync(const sAutomobileBaseSync& other);
+	~sAutomobileBaseSync() override;
+
+	bool Compare(const sAutomobileBaseSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+
+#pragma pack(push, 1)
+struct tAutomobileBaseSyncsDeltas
+{
+	uint32 nAutomobileBaseDiff;   // eAutomobileBaseSync
+	tVehicleSyncsDeltas tVehicleDiff;
+
+	inline void SetEqual()
+	{
+		tVehicleDiff.SetEqual(); // useless
+		//nAutomobileBaseDiff = eAutomobileBaseSync::MP_PKTD_AUTOBASE_EQUAL;
+		memset(this, eAutomobileBaseSync::MP_PKTD_AUTOBASE_EQUAL, sizeof(tAutomobileBaseSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tVehicleDiff.SetDifference(); // useless
+		//nAutomobileBaseDiff = eAutomobileBaseSync::MP_PKTD_AUTOBASE_FULL;
+		memset(this, static_cast<uint32>(eAutomobileBaseSync::MP_PKTD_AUTOBASE_FULL), sizeof(tAutomobileBaseSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tAutomobileBaseSyncsDeltas) == 32, "sizeof(tAutomobileBaseSyncsDeltas)");
+#pragma pack(pop)
+
+
+struct cAutomobileBaseMG : public cVehicleMG {
+	cAutomobileBaseMG(sElement* elem);
+
+	~cAutomobileBaseMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+
+	void PreRenderWheels(sAutomobileBaseSync* pSync, CVehicleModelInfo* pModelInfo);
+};
+
+
+struct sAutomobileBase : sVehicle {
+public:
+	RwFrame* m_aCarNodes[MAX_CAR_NODES];
+	sDoor Doors[NUM_DOORS];
+
+	sAutomobileBase();
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sAutomobileBase::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sAutomobileBase() override;
+	void ApplyClientSync(uint16 time) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	bool IsTransferable(void) override;
+	void TransferEntity(int16 nDestPlayer) override;
+	void Initialise() override;
+	void SetupModel() override;
+
+	void CompareSyncState(sAutomobileBaseSync* pSync, sAutomobileBaseSync* pLastSync, uint32 nDelta, tAutomobileBaseSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sAutomobileBaseSync* pSync, tAutomobileBaseSyncsDeltas* pDiff);
+	void ReadSyncFromStreamAutomobileBase(sReadSyncStream* pSyncStream, sAutomobileBaseSync* pOutSync);
+
+	void SetupDoors();
+	void PreRenderDoor(sAutomobileBaseSync* pSync, eCarNodes component, eDoors nDoor);
+};
+#endif
+
+------------------------- "sBike.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "Bike.h"
+
+#include "multiplayer/elements/sVehicle.h"
+
+enum eBikeSync
+{
+	MP_PKTD_BIKE_EQUAL           = 0,
+	MP_PKTD_BIKE_VEHICLE	     = BIT(0), // sVehicleSync
+	MP_PKTD_BIKE_BAR_STEER_ANGLE = BIT(1), // m_fBarSteerAngle // руль
+	MP_PKTD_BIKE_WHEEL_STATUS_0  = BIT(2), // m_wheelStatus[0]
+	MP_PKTD_BIKE_WHEEL_STATUS_1  = BIT(3), // m_wheelStatus[1]
+	MP_PKTD_BIKE_LEAN_ANGLE      = BIT(4), // m_fLeanAngle // лево/право
+	MP_PKTD_BIKE_FULL               = -1,  // full diff
+};
+
+struct sBikeSync : sVehicleSync
+{
+public:
+	float m_fBarSteerAngle;
+	float m_fLeanAngle;
+	uint8 m_wheelStatus[2];
+	uint8 field_22A[2]; // pad
+	int32 field_22C;
+
+	sBikeSync();
+	sBikeSync(CBike* bike);
+	sBikeSync(const sBikeSync& other);
+	~sBikeSync() override;
+
+	bool Compare(const sBikeSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BIKE; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tBikeSyncsDeltas/* : tVehicleSyncsDeltas*/
+{
+	tVehicleSyncsDeltas tVehicleDiff; // It's similar to inheritance, but in sBmx the fields are the other way around, so manual diff
+	uint32 nBikeDiff;   // eBikeSync
+
+	inline void SetEqual()
+	{
+		tVehicleDiff.SetEqual(); // useless
+		//nBikeDiff = eBikeSync::MP_PKTD_BIKE_EQUAL;
+		memset(this, eBikeSync::MP_PKTD_BIKE_EQUAL, sizeof(tBikeSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tVehicleDiff.SetDifference(); // useless
+		//nBikeDiff = eBikeSync::MP_PKTD_BIKE_FULL;
+		memset(this, static_cast<uint32>(eBikeSync::MP_PKTD_BIKE_FULL), sizeof(tBikeSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tBikeSyncsDeltas) == 32, "sizeof(tBikeSyncsDeltas)");
+#pragma pack(pop)
+
+class cBikeMG : public cVehicleMG {
+public:
+
+	cBikeMG(sElement* elem);
+
+	~cBikeMG() override;
+	void PreRender(void) override;
+//#ifdef FIX_BUGS
+//	void Render(void) override;
+//#endif
+};
+
+
+struct sBike : sVehicle {
+public:
+	float m_aSuspensionSpringRatio[4];
+	RwFrame* m_aBikeNodes[MAX_BIKE_NODES];
+	float m_aWheelBasePosition[2];
+	float m_fRearForkLength;
+	float m_fFrontForkY;
+	float m_fFrontForkZ;
+	float m_fFrontForkSlope;
+
+
+	sBike();
+	sBike(CBike* pBike);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sBike::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sBike() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BIKE; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void SetupModel() override;
+
+	void CompareSyncState(sBikeSync* pSync, sBikeSync* pLastSync, uint32 nDelta, tBikeSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sBikeSync* pSync, tBikeSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sBikeSync* pSync, sBikeSync* pLastSync, uint32 nDelta);
+
+	void Fix();
+};
+
+------------------------- "sBmx.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/elements/sVehicle.h"
+#ifndef GTA_LIBERTY
+#include "Bmx.h"
+
+#ifdef MULTIGAME_ELEMENTS_COMPAT_IMPROVEMENTS
+	#define MULTIGAME_BMX_IMPROVEMENTS // this kill psp compat (sync reader/writer)
+#endif
+#if defined(MULTIGAME_BMX_IMPROVEMENTS) && !defined(ADHOCCTL_USE_CUSTOM_IDENT)
+static_assert(false, "BMX IMPROVEMENTS without user device detection will break sync parser compatibility"); // need flag to skip send custom delta
+#endif
+
+enum eBmxSync
+{
+	MP_PKTD_BMX_EQUAL           = 0,
+	MP_PKTD_BMX_VEHICLE         = BIT(0), // sVehicleSync
+	MP_PKTD_BMX_PEDAL_ANGLE_L   = BIT(1), // m_fPedalAngleL
+	MP_PKTD_BMX_PEDAL_ANGLE_R   = BIT(2), // m_fPedalAngleR
+	MP_PKTD_BMX_CRANK_ANGLE     = BIT(3), // m_fCrankAngle
+#ifdef MULTIGAME_BMX_IMPROVEMENTS
+	MP_PKTD_BMX_BAR_STEER_ANGLE = BIT(4), // m_fBarSteerAngle // руль
+	MP_PKTD_BMX_WHEEL_STATUS_0  = BIT(5), // m_wheelStatus[0]
+	MP_PKTD_BMX_WHEEL_STATUS_1  = BIT(6), // m_wheelStatus[1]
+	MP_PKTD_BMX_LEAN_ANGLE      = BIT(7), // m_fLeanAngle // лево/право
+#endif
+	MP_PKTD_BMX_FULL            = -1,     // full diff
+};
+
+struct sBmxSync : sVehicleSync
+{
+public:
+	float m_fPedalAngleL;
+	float m_fPedalAngleR;
+	float m_fCrankAngle;
+#ifdef MULTIGAME_BMX_IMPROVEMENTS
+	float m_fBarSteerAngle;
+	float m_fLeanAngle;
+	uint8 m_wheelStatus[2];
+#endif
+
+	sBmxSync();
+	sBmxSync(CBmx* pBmx);
+	sBmxSync(const sBmxSync& other);
+	~sBmxSync() override;
+
+	bool Compare(const sBmxSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BMX; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tBmxSyncsDeltas
+{
+	uint32 nBmxDiff;   // eBmxSync
+	tVehicleSyncsDeltas tVehicleDiff;
+
+	inline void SetEqual()
+	{
+		tVehicleDiff.SetEqual(); // useless
+		//nBmxDiff = eBmxSync::MP_PKTD_BMX_EQUAL;
+		memset(this, eBmxSync::MP_PKTD_BMX_EQUAL, sizeof(tBmxSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tVehicleDiff.SetDifference(); // useless
+		//nBmxDiff = eBmxSync::MP_PKTD_BMX_FULL;
+		memset(this, static_cast<uint32>(eBmxSync::MP_PKTD_BMX_FULL), sizeof(tBmxSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tBmxSyncsDeltas) == 32, "sizeof(tBmxSyncsDeltas)");
+#pragma pack(pop)
+
+class cBmxMG : public cVehicleMG {
+public:
+
+	cBmxMG(sElement* elem);
+
+	~cBmxMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+};
+
+
+struct sBmx : sVehicle {
+public:
+	RwFrame* m_aBmxNodes[MAX_BIKE_NODES];
+	float m_aSuspensionSpringRatio[4];
+
+	sBmx();
+	sBmx(CBmx* pBmx);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sBmx::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sBmx() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BMX; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void Initialise() override;
+	void SetupModel() override;
+
+	void CompareSyncState(sBmxSync* pSync, sBmxSync* pLastSync, uint32 nDelta, tBmxSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sBmxSync* pSync, tBmxSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sBmxSync* pSync, sBmxSync* pLastSync, uint32 nDelta);
+
+#ifdef FIX_BUGS
+	void Fix();
+#endif
+};
+#endif
+
+------------------------- "sBoat.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/elements/sVehicle.h"
+#include "Boat.h"
+
+#ifndef GTA_LIBERTY
+enum eBoatSync
+{
+	MP_PKTD_BOAT_EQUAL   = 0,
+	MP_PKTD_BOAT_VEHICLE = BIT(0), // sVehicleSync
+	MP_PKTD_BOAT_FULL    = -1,     // full diff
+};
+
+
+struct sBoatSync : sVehicleSync
+{
+public:
+
+	sBoatSync();
+	sBoatSync(CBoat* pBoat);
+	sBoatSync(const sBoatSync& other);
+	~sBoatSync() override;
+
+	bool Compare(const sBoatSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BOAT; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tBoatSyncsDeltas
+{
+	uint8 nBoatDiff;   // eBoatSync
+	uint8 field_1[3];  // pad, perfecto
+	tVehicleSyncsDeltas tVehicleDiff;
+
+	inline void SetEqual()
+	{
+		tVehicleDiff.SetEqual(); // useless
+		//nBoatDiff = eBoatSync::MP_PKTD_BOAT_EQUAL;
+		memset(this, eBoatSync::MP_PKTD_BOAT_EQUAL, sizeof(tBoatSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tVehicleDiff.SetDifference(); // useless
+		//nBoatDiff = eBoatSync::MP_PKTD_BOAT_FULL;
+		memset(this, static_cast<uint32>(eBoatSync::MP_PKTD_BOAT_FULL), sizeof(tBoatSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tBoatSyncsDeltas) == 32, "sizeof(tBoatSyncsDeltas)");
+#pragma pack(pop)
+
+class cBoatMG : public cVehicleMG {
+public:
+	CWaterWake* m_pLeftWake;
+	CWaterWake* m_pRightWake;
+
+	cBoatMG(sElement* elem);
+
+	~cBoatMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+};
+
+
+struct sBoat : sVehicle {
+public:
+
+	sBoat();
+	sBoat(CBoat* pBoat);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sBoat::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sBoat() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_BOAT; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void SetupModel() override;
+
+	void CompareSyncState(sBoatSync* pSync, sBoatSync* pLastSync, uint32 nDelta, tBoatSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sBoatSync* pSync, tBoatSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sBoatSync* pSync, sBoatSync* pLastSync, uint32 nDelta);
+
+#ifdef FIX_BUGS
+	void Fix();
+#endif
+};
+#endif
+
+------------------------- "sElement.h" -------------------------
+#pragma once
+#include "common.h"
+#include "Entity.h"
+#include <deque>
+#include "multiplayer/public.h"
+#include "multiplayer/InterestZone.h"
+#include "multiplayer/net/public.h" // hash
+
+#define BLOCK_SIZE_START(fieldStart, type) (offsetof(type, fieldStart))
+#define BLOCK_SIZE_END(fieldStart, type) (sizeof(type) - BLOCK_SIZE_START(fieldStart, type))
+//#define PTR_BLOCK_SIZE_END(pStart, pField, type) (sizeof(type) - (((uint8*)pField) - ((uint8*)pStart)))
+
+#define DECLARE_ELEMENT_CONSTRUCT(element, lt, from)
+#define DECLARE_ELEMENT_DESTRUCT(element)
+#define DECLARE_SYNC_CONSTRUCT(sync)
+#define DECLARE_SYNC_DESTRUCT(sync)
+
+enum class eElementType { // https://prnt.sc/jO0XbAwdsaIk
+	ELEMENT_TYPE_PLAYER = 0,
+	ELEMENT_TYPE_PED,
+	ELEMENT_TYPE_AUTOMOBILE,
+	ELEMENT_TYPE_BIKE,
+	ELEMENT_TYPE_HELI,
+	ELEMENT_TYPE_RADAR_BLIP,
+	ELEMENT_TYPE_TEXT,
+	ELEMENT_TYPE_PICKUP,
+#ifndef GTA_LIBERTY
+	ELEMENT_TYPE_BOAT,
+	ELEMENT_TYPE_PLANE,
+	ELEMENT_TYPE_BMX,
+	ELEMENT_TYPE_QUADBIKE,
+	ELEMENT_TYPE_NETMETER2D,
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	ELEMENT_TYPE_OBJECT,
+#endif
+	NUM_ELEMENT_TYPES
+};
+
+#ifdef DEBUG_MULTIGAME_IMPROVEMENTS
+enum eElementSyncType {
+	SYNC_TYPE_NONE = 0,
+	SYNC_TYPE_RAW_TIME_EQ,
+	SYNC_TYPE_INTERP_TIME_EQ,
+	SYNC_TYPE_INTERP_NEW,
+	SYNC_TYPE_EXTERP_NEW,
+	SYNC_TYPE_FRONT_FALLBACK,
+	SYNC_TYPE_EMPTY_FALLBACK
+};
+
+extern const char* GetSyncTypeName(eElementSyncType type);
+#endif
+
+
+// forward decl
+class sPeerState;
+
+struct sPlayer;         // 0
+struct sPlayerSync;     // 0 S
+struct sPed;            // 1
+struct sPedSync;        // 1 S
+struct sAutomobile;     // 2
+struct sAutomobileSync; // 2 S
+struct sBike;           // 3
+struct sBikeSync;       // 3 S
+struct sHeli;           // 4
+struct sHeliSync;       // 4 S
+struct sRadarBlip;      // 5
+struct sRadarBlipSync;  // 5 S
+struct sTextSprite;     // 6
+struct sTextSpriteSync; // 6 S
+struct sPickup;         // 7
+struct sPickupSync;     // 7 S
+
+#ifndef GTA_LIBERTY
+struct sBoat;           // 8
+struct sBoatSync;       // 8 S
+struct sPlane;          // 9
+struct sPlaneSync;      // 9 S
+struct sBmx;            // 10
+struct sBmxSync;        // 10 S
+struct sQuadBike;       // 11
+struct sQuadBikeSync;   // 11 S
+struct sNetMeter2d;     // 12
+struct sNetMeter2dSync; // 12 S
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+struct sObject;     // 13
+struct sObjectSync; // 13 S
+#endif
+
+struct sElement;
+struct sElementSync;
+struct sElementPhysical;
+struct sElementPhysicalSync;
+struct sVehicle;
+struct sVehicleSync;
+#ifndef GTA_LIBERTY
+struct sAutomobileBase;
+struct sAutomobileBaseSync;
+struct sSpriteBase;
+struct sSpriteBaseSync;
+#endif
+
+union uElement
+{
+	void* base;
+	sPlayer* player;
+	sPed* ped;
+	sAutomobile* automobile;
+	sBike* bike;
+	sHeli* heli;
+	sRadarBlip* radarblip;
+	sTextSprite* text;
+	sPickup* pickup;
+#ifndef GTA_LIBERTY
+	sBoat* boat;
+	sPlane* plane;
+	sBmx* bmx;
+	sQuadBike* quadbike;
+	sNetMeter2d* netmeter;
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	sObject* object;
+#endif
+	sElement* element;
+	sElementPhysical* elementphysical;
+	sVehicle* vehicle;
+#ifndef GTA_LIBERTY
+	sAutomobileBase* automobilebase;
+	sSpriteBase* sprite;
+#endif
+};
+
+union uElementSync
+{
+	void* base;
+	sPlayerSync* player;
+	sPedSync* ped;
+	sAutomobileSync* automobile;
+	sBikeSync* bike;
+	sHeliSync* heli;
+	sRadarBlipSync* radarblip;
+	sTextSpriteSync* text;
+	sPickupSync* pickup;
+#ifndef GTA_LIBERTY
+	sBoatSync* boat;
+	sPlaneSync* plane;
+	sBmxSync* bmx;
+	sQuadBikeSync* quadbike;
+	sNetMeter2dSync* netmeter;
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	sObjectSync* object;
+#endif
+	sElementSync* element;
+	sElementPhysicalSync* elementphysical;
+	sVehicleSync* vehicle;
+#ifndef GTA_LIBERTY
+	sAutomobileBaseSync* automobilebase;
+	sSpriteBaseSync* sprite;
+#endif
+};
+
+struct tSyncEntry {
+public:
+	uint16 m_nTime;
+	//int8 m_pad0[2];
+	uElementSync m_pAttachedElement; // m_pSync
+};
+
+// old: // TODO(MP): this somehow is extending CEntity? probably psp matrix, probably aligned
+typedef CMatrix CMGMatrix; // pad https://prnt.sc/ucGw4s7JyeOt, lcs printf log size https://prnt.sc/F2oK5wZMQsug
+
+struct sElementSync {
+	bool m_bUnk; // for prev syncs
+	//uint8 m_nPad0[3];
+	inline sElementSync() { m_bUnk = 0; }
+	inline sElementSync(const sElementSync& other) { m_bUnk = other.m_bUnk; }
+//#ifdef GTA_LIBERTY // TODO: LCS ifdefs override
+//	~sElementSync() {}
+//#else
+	virtual ~sElementSync() {} // vcs vft : 1
+//#endif
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump() { debug("=== sElementSync Dump ===\nm_bUnk: %d\n", m_bUnk); }
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	virtual eElementType GetType() = 0;
+#endif
+};
+
+using ElementCapability = void* (*)(void);
+
+struct sElement
+{
+public:
+
+	// Flags
+	union
+	{
+		struct
+		{
+			uint8 bSendedCollision : 1; // (xref:  CPhysical::SendMuliVehicleCollision)
+			uint8 b0_2 : 1; // xref: cMultiGame::SendTransferEntityMsg ????
+			uint8 b0_4 : 1;
+			uint8 b0_8 : 1;
+			uint8 b0_10 : 1;
+			uint8 b0_20 : 1;
+			uint8 b0_40 : 1;
+			uint8 b0_80 : 1;
+		};
+		uint8 m_nFlags;
+	};
+
+	bool m_bWasTransfered;
+	int8 m_nPrevOwnerID; // i8 in ctor -1, m_nOwnerID i8?
+	uint8 m_nOwnerID;
+	bool m_bIsNewSync;
+	int8 field_5; // pad
+	int16 m_nPrevID; // i16 in ctor -1, m_nID i16?
+	uint16 m_nID;
+	uint16 m_nTime;
+	uint16 m_nDeltaTime;
+	uint16 m_nLastSentFrame;
+	std::deque<tSyncEntry> m_vSync;  // m_vRawStates
+	std::deque<tSyncEntry> m_vSyncB; // m_vInterpolatedStates
+	uElementSync m_pSync;
+	cInterestZone* m_pZone;
+	CEntity* m_pEntity; // from who created (CPed, CAutomobile, etc), native gta entity, what we synced
+#ifdef DEBUG_MULTIGAME_IMPROVEMENTS
+	eElementSyncType m_nSyncType;
+	uint8 bSendedCreation : 1; // 1st full sync, assert in delta, make shure we sended creation flag
+	uint8 bCurrSend : 1; // in send now
+	uint8 bCurrRecv : 1; // in recv now
+#endif
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	uint8 bVanilaCompatible : 1; // skip element send, skip header + unknown elem type for vanila
+	uint8 bCurrDestPeerVanilaDevice : 1; // set before calc delta, reset after send, custom delta skip
+	uint8 bReceivedEntity : 1;
+#endif
+
+	sElement();
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sElement::Capability); }
+
+	// 0 nil
+	virtual ElementCapability GetCapability(); // vcs vft : 1
+	virtual bool HasCapability(ElementCapability capability); // vcs vft : 2
+	virtual ~sElement(); // vcs vft : 3
+	virtual sElementSync* CreateSync() = 0; // vcs vft : 4 __purecall
+	virtual void DisposeSync(sElementSync* pSync) = 0; // vcs vft : 5 __purecall // old DeleteSync
+	virtual sElementSync* CreateSyncFromOther(sElementSync* pSync) = 0; // vcs vft : 6 __purecall // old CopyInfo, CopySync, CreateSyncFromOther
+	virtual bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) = 0; // vcs vft : 7 __purecall // old IsSyncEqual, CompareSync, because it doesn't check all sync fields
+	virtual eElementType GetType() = 0; // vcs vft : 8 __purecall
+	virtual void ApplyClientSync(uint16 nTime); // vcs vft: 9 // old OnClientCreate
+	virtual void Update(uint16 nTime); // vcs vft: 10 // from sElement::FindSync
+	virtual bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) = 0; // vcs vft: 11 __purecall // time can be -1 (0 - 1)
+	virtual void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) = 0; // vcs vft: 12 __purecall
+	virtual void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime); // vcs vft: 13 // CreateFromSync, ReceiveEntity, OnReceiveTransfer, mk vehice, ped etc
+	virtual void UpdateDelta(sElementSync* pSync, uint16 nTimeDelta); // vcs vft: 14 // [nTime ticks when > 0] // todo check u16/float
+	virtual void ApplyDeltaState(sElementSync* pSync, uint16 nTimeDelta); // vcs vft: 15 // [NO PREV SYNC] // todo check u16/float
+	virtual void InterpolateDeltaState(sElementSync* pSyncA, sElementSync* pSyncB, float fDelta); // vcs vft: 16 // UpdateDeltaState [WITH PREV SYNC] pSyncA curr for mod, pSyncB our target
+	virtual bool IsTransferable(void) { return true; } // vcs vft: 17
+	virtual void TransferEntity(int16 nDestPlayer); // vcs vft: 18
+	virtual void RegisterSelf(); // vcs vft: 19
+	virtual void RegisterSelfWithOwner(uint8 nOwner, uint16 nID); // name hiding avoid // vcs vft: 20 // last sElement
+
+	void PurgeAttached(); // TODO: its in scalar double vft, recheck impl
+
+	void AttachSync(uint16 nTime, sElementSync* pSync);
+#ifdef DEBUG_MULTIGAME_IMPROVEMENTS
+	uElementSync FindSync(uint16 nTime, bool* bIsNewSync, eElementSyncType* foundType = nil); // get or create
+#else
+	uElementSync FindSync(uint16 nTime, bool* bIsNewSync); // get or create
+#endif
+	uElementSync GetSyncWithTime(uint16 nTime);
+	void RegisterZone(cInterestZone* pZone);
+	sPlayer* GetOwnerPlayer();
+	void ClearSyncs();
+	void DisposeAttachedDelta(uint16 nNetTime, uint16 nZoneTime);
+	void DisposeAttached(uint16 nTime);
+	uElementSync GetSyncWithTime2(uint16 nState, uint16 nBasis);
+	void DisposeFrame(uint16 nTime);
+
+	inline bool WasTransfered(void) { return m_bWasTransfered; }
+#ifdef DEBUG_MULTIGAME_IMPROVEMENTS
+	inline uElementSync GetSync() {
+		if (m_pSync.element == nil)
+			m_pSync = FindSync(m_nTime, &m_bIsNewSync, &m_nSyncType);
+		return m_pSync;
+	}
+#else
+	inline uElementSync GetSync() {
+		if (m_pSync.element == nil) {
+			bool bIsNewSync = false; // useless
+			m_pSync = FindSync(m_nTime, &bIsNewSync);
+			m_bIsNewSync = bIsNewSync;
+		}
+		return m_pSync;
+	}
+#endif
+	inline uint16 GetOwner() { return m_nOwnerID; };
+	inline void SetOwner(uint16 owner) { m_nOwnerID = owner; };
+	inline uint16 GetID() { return m_nID; };
+	inline void SetID(uint16 id) { m_nID = id; }
+
+	// Get/Set invisible native gta entity for mp sync (CEntity)
+	inline CEntity* GetEntity() { return m_pEntity; };
+	inline void SetEntity(CEntity* pEntity) { m_pEntity = pEntity; };
+
+	/*inline*/ sPeerState* GetPeer(); // custom
+	/*inline*/ const char* GetOwnerNickname(); // custom
+	/*inline*/ uint32 GetSyncCount(bool owned); // custom
+
+	inline tSyncEntry* FindSyncEntry(sElementSync* pSync, bool* bFromMainBuffer = nil) {
+		if (!pSync) return nil;
+		if (bFromMainBuffer) *bFromMainBuffer = false;
+		for (auto& sM : m_vSync) {
+			if (sM.m_pAttachedElement.element == pSync) {
+				if (bFromMainBuffer) *bFromMainBuffer = true;
+				return &sM;
+			}
+		}
+		for (auto& sM : m_vSyncB) {
+			if (sM.m_pAttachedElement.element == pSync)
+				return &sM;
+		}
+		return nil;
+	}
+
+	inline uint32 CalcSyncHash() {
+		uint32 GetSyncSizeByElement(sElement* pElement);
+		return fast_hash32(GetSync().element, GetSyncSizeByElement(this));
+	}
+};
+
+extern bool gb_mp_will_destroy_elem; // leftover
+
+------------------------- "sElementPhysical.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "Physical.h"
+
+#include "multiplayer/elements/sElement.h"
+
+enum ePhysicalSync
+{
+	MP_PKTD_PHY_EQUAL      = 0,
+	MP_PKTD_PHY_MATRIX     = BIT(0), // m_matrix (right, forward, up)
+	MP_PKTD_PHY_POSITION   = BIT(1), // pos
+	MP_PKTD_PHY_MOVE_SPEED = BIT(2), // m_vecMoveSpeed
+	MP_PKTD_PHY_TURN_SPEED = BIT(3), // m_vecTurnSpeed
+	MP_PKTD_PHY_MOVE_FRICT = BIT(4), // m_vecMoveFriction
+	MP_PKTD_PHY_TURN_FRICT = BIT(5), // m_vecTurnFriction
+	MP_PKTD_PHY_PHYELEM    = BIT(6), // mass
+	MP_PKTD_PHY_FLAGS      = BIT(7), // flags
+	MP_PKTD_PHY_FULL       = -1,
+};
+
+struct sElementPhysicalSync : sElementSync {
+private:
+	//int8 m_nPad1[8];
+	CMGMatrix m_matrix;
+	CVector m_vecMoveSpeed;
+	CVector m_vecTurnSpeed;
+	CVector m_vecMoveFriction;
+	CVector m_vecTurnFriction;
+
+	// LVCS Flags B
+	union
+	{
+		struct
+		{
+			uint8 b154_1 : 1;
+			uint8 bHasBlipPhys : 1;
+			uint8 b154_4 : 1;
+			uint8 bNoRadarForEnemy : 1;
+			uint8 b154_10 : 1;
+			uint8 b154_20 : 1;
+			uint8 b154_40 : 1;
+			uint8 b154_80 : 1;
+		};
+		uint8 m_nPhys_lvcs_unk_flagsB;
+	};
+
+protected:
+	sElementPhysicalSync();
+	sElementPhysicalSync(CPhysical* source);
+	sElementPhysicalSync(const sElementPhysicalSync& other); // inlined
+	~sElementPhysicalSync() override;
+
+	bool Compare(const sElementPhysicalSync& other);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+public:
+
+	inline CVector& GetMoveSpeed() { return m_vecMoveSpeed; }
+	inline void SetMoveSpeed(const CVector& vecMoveSpeed) { m_vecMoveSpeed = vecMoveSpeed; }
+	inline CVector& GetTurnSpeed() { return m_vecTurnSpeed; }
+	inline void SetTurnSpeed(const CVector& vecTurnSpeed) { m_vecTurnSpeed = vecTurnSpeed; }
+	inline CVector& GetMoveFriction() { return m_vecMoveFriction; }
+	inline void SetMoveFriction(const CVector& vecMoveFriction) { m_vecMoveFriction = vecMoveFriction; }
+	inline CVector& GetTurnFriction() { return m_vecTurnFriction; }
+	inline void SetTurnFriction(const CVector& vecTurnFriction) { m_vecTurnFriction = vecTurnFriction; }
+	inline CMatrix& GetMatrix(void) { return m_matrix; }
+	inline void SetMatrix(const CMatrix& newMatrix) { m_matrix = newMatrix; }
+	inline uint8& GetFlags(void) { return m_nPhys_lvcs_unk_flagsB; }
+	inline void SetFlags(uint8 nPhys_lvcs_unk_flagsB) { m_nPhys_lvcs_unk_flagsB = nPhys_lvcs_unk_flagsB; }
+
+	//inline CVector& GetPosition(void) { return m_matrix.GetPosition(); }
+	//inline CVector& GetRight(void) { return m_matrix.GetRight(); }
+	//inline CVector& GetForward(void) { return m_matrix.GetForward(); }
+	//inline CVector& GetUp(void) { return m_matrix.GetForward(); }
+};
+
+
+/* a CPhysical extension for multigame */
+class cPhysicalMG : public CPhysical {
+public:
+	uElement m_pElem;
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	bool bIsObject;
+#endif
+
+
+	cPhysicalMG(sElement* elem);
+
+	~cPhysicalMG() override;
+	void ProcessControl(void) override;
+	void Render(void) override;
+	void ApplyMoveSpeed(void) override;
+	void ApplyTurnSpeed(void) override;
+	int32 ProcessEntityCollision(CEntity* ent, CColPoint* colpoints) override;
+
+	inline uElement GetElement(void) { return m_pElem; }
+
+
+	/* any class that derives from CPlacable cannot be allocated with default ::new operator
+	* in other words, this forces the programmer either to use CPools or other allocation
+	* strategy.
+	*/
+	void* operator new(size_t size) { return base::cMainMemoryManager::Instance()->Allocate(size); }
+	void operator delete(void* buf) noexcept { base::cMainMemoryManager::Instance()->Free(buf); }
+	//void* operator new(size_t sz) throw() { return malloc(sz); }
+	//void operator delete(void* p, size_t sz) throw() { free(p); }
+};
+
+struct sElementPhysical : sElement {
+protected:
+	cPhysicalMG* m_pPhyElem; // MG Entity (cPedMG, cAutomobileMG, etc), entity for render net sync by frame time
+	bool m_bWasPhyTransfered;
+	//int8 m_Pad1[3];
+#ifndef GTA_LIBERTY
+	uint32 m_nAcks;
+#endif
+public:
+
+	static int32 ms_nNumberOfSyncedPhysicals;
+
+	sElementPhysical();
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sElementPhysical::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sElementPhysical() override;
+	void ApplyClientSync(uint16 nTime) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void ApplyDeltaState(sElementSync* pSync, uint16 nTimeDelta) override;
+	void InterpolateDeltaState(sElementSync* pSyncA, sElementSync* pSyncB, float fDelta) override;
+	void RegisterSelf() override;
+	virtual void TransferPhysicalEntity();
+
+	uint8 CompareSyncState(sElementPhysicalSync* pSync, sElementPhysicalSync* pLastSync);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sElementPhysicalSync* pSync, uint8 nDiffMask);
+	void ReadSyncFromStreamPhysical(sReadSyncStream* pSyncStream, sElementPhysicalSync* pOutSync);
+	bool HasAckPeerID(uint32 nPeerID);
+	bool HasAcksFromAllPeers();
+	void AddAckPeerID(uint32 nPeerID);
+	void TransferZone();
+
+	// Get/Set visible Multiplayer entity (cPhysicalMG)
+	inline cPhysicalMG* GetPhysical() { return m_pPhyElem; }
+	inline void SetPhysical(cPhysicalMG* pPhyElem) { m_pPhyElem = pPhyElem; };
+};
+
+------------------------- "sHalo.h" -------------------------
+#include "common.h"
+
+#include <vector>
+
+struct sHaloElement {
+public:
+	uint16 m_nHandleID;
+	//int8 m_pad1[14];
+	CVector m_vecPos;
+	CVector m_vecExtent;
+	float m_fMarkerSize;
+	CRGBA m_Colour;
+
+	sHaloElement(uint16 id, CVector& pos, CVector& ext, uint32 colour, float fMarkerSize);
+	void Update();
+};
+
+struct sHalo {
+private:
+	uint16 m_nCount;
+	//int8 m_pad1[2];
+	std::vector<sHaloElement*> m_HaloElements;
+public:
+
+	sHalo();
+	uint16 Add(CVector& pos, CVector& ext, uint32 colour, float fMarkerSize);
+	void Remove(uint16 id);
+	void Reset();
+	void Update();
+
+	static void Init();
+};
+
+------------------------- "sHeli.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/elements/sAutomobile.h"
+#ifndef GTA_LIBERTY
+#include "Heli.h"
+
+enum eHeliSync
+{
+	MP_PKTD_HELI_EQUAL    = 0,
+	MP_PKTD_HELI_AUTOBASE = BIT(0), // sAutomobileBaseSync
+	MP_PKTD_HELI_FULL     = -1,     // full diff
+};
+
+struct sHeliSync : sAutomobileBaseSync
+{
+public:
+
+	sHeliSync();
+	sHeliSync(CHeli* pHeli);
+	sHeliSync(const sHeliSync& other);
+	~sHeliSync() override;
+
+	bool Compare(const sHeliSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_HELI; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tHeliSyncsDeltas
+{
+	uint32 nHeliDiff; // eHeliSync
+	tAutomobileBaseSyncsDeltas tAutomobileBaseDiff;
+
+	inline void SetEqual()
+	{
+		tAutomobileBaseDiff.SetEqual(); // useless
+		//nHeliDiff = eHeliSync::MP_PKTD_HELI_EQUAL;
+		memset(this, eHeliSync::MP_PKTD_HELI_EQUAL, sizeof(tHeliSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tAutomobileBaseDiff.SetDifference(); // useless
+		//nHeliDiff = eHeliSync::MP_PKTD_HELI_FULL;
+		memset(this, static_cast<uint32>(eHeliSync::MP_PKTD_HELI_FULL), sizeof(tHeliSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tHeliSyncsDeltas) == 36, "sizeof(tHeliSyncsDeltas)");
+#pragma pack(pop)
+
+class cHeliMG : public cAutomobileBaseMG {
+public:
+	float m_fMainRotorAngle;
+	float m_fRearRotorAngle;
+	uint32 field_188;
+	uint32 field_18C;
+
+	cHeliMG(sElement* elem);
+
+	~cHeliMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+};
+
+
+struct sHeli : sAutomobileBase {
+public:
+
+	sHeli();
+	sHeli(CHeli* pHeli);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sHeli::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sHeli() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_HELI; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void Initialise() override;
+	void SetupModel() override;
+
+	void CompareSyncState(sHeliSync* pSync, sHeliSync* pLastSync, uint32 nDelta, tHeliSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sHeliSync* pSync, tHeliSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sHeliSync* pSync, sHeliSync* pLastSync, uint32 nDelta);
+
+#ifdef FIX_BUGS
+	void Fix();
+#endif
+};
+#endif
+
+------------------------- "sNetMeter2d.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "leeds/base/stringt.h"
+#include "multiplayer/elements/sSpriteBase.h"
+#include "Hud.h"
+
+#ifndef GTA_LIBERTY
+
+enum eNetMeter2dSync
+{
+	MP_PKTD_NETMTR_EQUAL = 0,
+	MP_PKTD_NETMTR_BASE         = BIT(0), // base
+	MP_PKTD_NETMTR_ALPHA        = BIT(1), // m_Alpha
+	MP_PKTD_NETMTR_FILL_RATIO   = BIT(2), // m_fFillRatio
+	MP_PKTD_NETMTR_IS_FLASHING  = BIT(3), // m_bIsFlashing
+	MP_PKTD_NETMTR_IS_USE_TITLE = BIT(4), // m_bIsUseTitle
+	MP_PKTD_NETMTR_TITLE_KEY    = BIT(5), // m_sTitleKey
+	MP_PKTD_NETMTR_FULL         = -1,	  // full diff
+};
+
+struct sNetMeter2dSync : public sSpriteBaseSync
+{
+public:
+	uint8 m_Alpha;
+	//uint8 field_21[3]; // pad
+	float m_fFillRatio;
+	bool m_bIsFlashing;
+	bool m_bIsUseTitle;
+	//uint8 field_2A[2]; // pad
+	base::string m_sTitleKey;
+
+	sNetMeter2dSync();
+	sNetMeter2dSync(float posX, float posY, float width, float height);
+	sNetMeter2dSync(const sNetMeter2dSync& other);
+	~sNetMeter2dSync() override;
+
+	bool Compare(const sNetMeter2dSync& other);
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_NETMETER2D; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tNetMeter2dSyncsDeltas
+{
+	uint16 nNetMeterDiff;   // eNetMeter2dSync
+	uint16 nBaseSpriteDiff; // eSpriteBaseSync
+
+	inline void SetEqualNetMeter()
+	{
+		memset(this, eNetMeter2dSync::MP_PKTD_NETMTR_EQUAL, sizeof(tNetMeter2dSyncsDeltas));
+		//nNetMeterDiff = eNetMeter2dSync::MP_PKTD_NETMTR_EQUAL;
+		//nBaseSpriteDiff = eSpriteBaseSync::MP_PKTD_SPR_BASE_EQUAL;
+	}
+
+	inline void SetDifferenceNetMeter()
+	{
+		memset(this, static_cast<uint32>(eNetMeter2dSync::MP_PKTD_NETMTR_FULL), sizeof(tNetMeter2dSyncsDeltas)); // 0xFFFFFFFF
+		//nNetMeterDiff = eNetMeter2dSync::MP_PKTD_NETMTR_FULL;
+		//nBaseSpriteDiff = eSpriteBaseSync::MP_PKTD_SPR_BASE_FULL;
+	}
+};
+static_assert(sizeof(tNetMeter2dSyncsDeltas) == 4, "sizeof(tNetMeter2dSyncsDeltas)");
+#pragma pack(pop)
+
+
+struct sNetMeter2d : sSpriteBase // (VIP, HUNTERATTACK) bar
+{
+public:
+	cHudBar m_HudBar;
+
+	sNetMeter2d();
+	sNetMeter2d(int32 nPeerID, float posX, float posY, float width, float height);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sNetMeter2d::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sNetMeter2d() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_NETMETER2D; }
+	void ApplyClientSync(uint16 time) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void OnHudPrint() override;
+
+
+	void CompareSyncState(sNetMeter2dSync* pSync, sNetMeter2dSync* pLastSync, tNetMeter2dSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sNetMeter2dSync* pSync, tNetMeter2dSyncsDeltas diff); // not pDiff kek
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sNetMeter2dSync* pSync, sNetMeter2dSync* pLastSync);
+
+	uint8 GetAlpha();
+	void SetAlpha(uint8 alpha);
+	float GetFillRatio();
+	void SetFillRatio(float fillRatio);
+	bool GetFlashing();
+	void SetFlashing(bool flashing);
+	bool GetUseTitle();
+	void SetUseTitle(bool isUse);
+	void SetTitleKey(const char* titleKey);
+};
+#endif
+
+------------------------- "sObject.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "Object.h"
+#include "multiplayer/elements/sElementPhysical.h"
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+
+enum eObjectSyncDelta
+{
+	MP_PKTD_OBJECT_EQUAL    = 0,
+	MP_PKTD_OBJECT_PHYSICAL = BIT(0),
+	MP_PKTD_OBJECT_HEALTH   = BIT(1),
+	MP_PKTD_OBJECT_FULL     = -1,     // full diff
+};
+
+struct sObjectSync : sElementPhysicalSync {
+public:
+	int8 m_nHealth;
+
+	sObjectSync();
+	sObjectSync(CObject* pObject);
+	sObjectSync(const sObjectSync& other);
+	~sObjectSync() override;
+
+	bool Compare(const sObjectSync& other);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_OBJECT; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tObjectSyncsDeltas
+{
+	uint32 nObjectDiff;    // eObjectSyncDelta
+	uint32 nPhysicalDiff;  // ePhysicalSync
+
+	inline void SetEqual()
+	{
+		memset(this, eObjectSyncDelta::MP_PKTD_OBJECT_EQUAL, sizeof(tObjectSyncsDeltas));
+		//nObjectDiff = eObjectSyncDelta::MP_PKTD_OBJECT_EQUAL;
+		//nPhysicalDiff = ePhysicalSync::MP_PKTD_PHY_EQUAL;
+	}
+
+	inline void SetDifference()
+	{
+		memset(this, static_cast<uint32>(eObjectSyncDelta::MP_PKTD_OBJECT_FULL), sizeof(tObjectSyncsDeltas)); // 0xFFFFFFFF
+		//nObjectDiff = eObjectSyncDelta::MP_PKTD_OBJECT_FULL;
+		//nPhysicalDiff = ePhysicalSync::MP_PKTD_PHY_FULL;
+	}
+};
+static_assert(sizeof(tObjectSyncsDeltas) == 8, "sizeof(tObjectSyncsDeltas)");
+#pragma pack(pop)
+
+class cObjectMG : public cPhysicalMG {
+public:
+
+	cObjectMG(sElement* elem);
+
+	~cObjectMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+};
+
+struct sObject : sElementPhysical {
+public:
+	CRGBA m_aColours[NUM_VEHICLE_COLOURS];
+
+	sObject();
+	sObject(CObject* pObject);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sObject::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sObject() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_OBJECT; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void UpdateDelta(sElementSync* pSync, uint16 nTimeDelta) override;
+	bool IsTransferable(void) override;
+	void TransferEntity(int16 nDestPlayer) override;
+
+
+	void CompareSyncState(sObjectSync* pSync, sObjectSync* pLastSync, uint32 nDelta, tObjectSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sObjectSync* pSync, tObjectSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sObjectSync* pSync, sObjectSync* pLastSync, uint32 nDelta);
+};
+#endif
+
+------------------------- "sPed.h" -------------------------
+#pragma once
+
+#include <vector>
+
+#include "common.h"
+#include "Ped.h"
+#include "Fire.h"
+
+#include "multiplayer/elements/sElementPhysical.h"
+
+enum
+{
+	NUM_MULTIPLAYER_SYNC_ANIMS = 5,
+};
+
+enum ePedSync
+{
+	MP_PKTD_PED_EQUAL              = 0,
+	MP_PKTD_PED_MODEL_TYPE         = BIT(0),  // m_pPhyElem->m_modelIndex, m_nPedType, (m_nCopModelIndex if cop)
+	MP_PKTD_PED_VEHICLE_ID         = BIT(1),  // m_nVehicleID
+	MP_PKTD_PED_POSITION_XY        = BIT(2),  // m_matrix.pos.x, m_matrix.pos.y
+	MP_PKTD_PED_POSITION_Z         = BIT(3),  // m_matrix.pos.z
+	MP_PKTD_PED_ROTATION_CUR       = BIT(4),  // m_fRotationCur
+	MP_PKTD_PED_ROTATION_DEST      = BIT(5),  // m_fRotationDest
+	MP_PKTD_PED_ANIM_COUNT         = BIT(6),  // m_nAnimCount
+	MP_PKTD_PED_ANIM_0             = BIT(7),  // m_aPedAnims[0]
+	MP_PKTD_PED_ANIM_1             = BIT(8),  // m_aPedAnims[1]
+	MP_PKTD_PED_ANIM_2             = BIT(9),  // m_aPedAnims[2]
+	MP_PKTD_PED_ANIM_3             = BIT(10), // m_aPedAnims[3]
+	MP_PKTD_PED_ANIM_4             = BIT(11), // m_aPedAnims[4]
+	MP_PKTD_PED_STATE              = BIT(12), // m_nPedState
+	MP_PKTD_PED_HEALTH             = BIT(13), // m_nHealth
+	MP_PKTD_PED_IK_FLAGS           = BIT(14), // m_CompressedPedIK.m_flags
+	MP_PKTD_PED_IK_DATA            = BIT(15), // m_CompressedPedIK (yaw/pitch)
+	MP_PKTD_PED_WEAPON_TYPE        = BIT(16), // m_eCurWeaponType
+	MP_PKTD_PED_BODY_PART_CAME_OFF = BIT(17), // m_bBodyPartJustCameOff
+	MP_PKTD_PED_DIE_ANIM_PLAYING   = BIT(18), // m_bIsPedDieAnimPlaying
+	MP_PKTD_PED_PLAYER_TEAM        = BIT(19), // m_nPlayerTeam
+	MP_PKTD_PED_PHYS_LVCS_UNK1     = BIT(20), // m_bPhys_lvcs_unk_1
+	MP_PKTD_PED_MOVE_SPEED         = BIT(21), // m_vecMoveSpeed
+	MP_PKTD_PED_PEER_LOCK_ON       = BIT(22), // m_nPeerLockOnMG
+	MP_PKTD_PED_SURFACE_TOUCHED    = BIT(23), // m_nSurfaceTouched
+	MP_PKTD_PED_MOVE_STATE         = BIT(24), // m_nMoveState
+	MP_PKTD_PED_WEAPON_STATE       = BIT(25), // m_eCurWeaponState (m_eCurWeaponType == 11)
+	MP_PKTD_PED_OBJECTIVE          = BIT(26), // m_nObjective
+	MP_PKTD_PED_PHYS_LVCS_FLAGS_B  = BIT(27), // m_nPedPhys_lvcs_unk_flagsB
+	MP_PKTD_PED_FULL               = -1,      // full diff
+};
+#define MP_PKTD_PED_ANIM_MASK(animIndex) (BIT(7) << (animIndex))
+
+
+enum ePedIKSync
+{
+	MP_PKTD_PED_IK_EQUAL			= 0,
+	MP_PKTD_PED_IK_HEAD_PITCH		= BIT(0),	// m_headOrient.pitch
+	MP_PKTD_PED_IK_HEAD_YAW			= BIT(1),	// m_headOrient.yaw
+	MP_PKTD_PED_IK_TORSO_PITCH		= BIT(2),	// m_torsoOrient.pitch
+	MP_PKTD_PED_IK_TORSO_YAW		= BIT(3),	// m_torsoOrient.yaw
+	MP_PKTD_PED_IK_UPPER_ARM_PITCH	= BIT(4),	// m_upperArmOrient.pitch
+	MP_PKTD_PED_IK_UPPER_ARM_YAW	= BIT(5),	// m_upperArmOrient.yaw
+	MP_PKTD_PED_IK_LOWER_ARM_PITCH	= BIT(6),	// m_lowerArmOrient.pitch
+	MP_PKTD_PED_IK_LOWER_ARM_YAW	= BIT(7),	// m_lowerArmOrient.yaw
+	MP_PKTD_PED_IK_HAND_ROLL		= BIT(8),	// m_nHandRoll
+	MP_PKTD_PED_IK_UA_ROLL			= BIT(9),	// m_nUaRoll
+	MP_PKTD_PED_IK_FULL				= -1,		// full diff
+};
+
+struct CompressedLimbOrientation {
+public:
+	uint16 pitch;
+	uint16 yaw;
+};
+static_assert(sizeof(CompressedLimbOrientation) == 4, "error size CompressedLimbOrientation");
+
+struct sPedIKSync {
+public:
+	uint8 m_flags; // CPedIK flags
+	//int8 m_pad0;
+	CompressedLimbOrientation m_headOrient;
+	CompressedLimbOrientation m_torsoOrient;
+	CompressedLimbOrientation m_upperArmOrient;
+	CompressedLimbOrientation m_lowerArmOrient;
+	uint16 m_nUaRoll; // recheck u16
+	uint16 m_nHandRoll; // recheck u16
+
+	inline sPedIKSync() {}
+	sPedIKSync(CPedIK* pPedIK);
+	~sPedIKSync() {}
+
+	static uint16 CompareSyncState(sPedIKSync* pSync, sPedIKSync* pLastSync);
+	static void PerformWriteSync(sWriteSyncStream* pSyncStream, sPedIKSync* pSync, uint16 nDiffMaskA, uint16 nDiffMask);
+	static void ReadSyncFromStream(sReadSyncStream* pSyncStream, sPedIKSync* pOutSync);
+
+	// 16384.0f BAMS
+	static uint16 PackFloatRad(float f) { return f * (16384.0f / M_PI); } // 5215.189f
+	static float UnpackFloatDeg(uint16 v) { return v * (180.0f / 16384.0f); } // 0.010986328f
+
+	inline static uint16 PackFloatDeg(float f) { return f * (16384.0f / 180.0f); }
+	inline static float UnpackFloatRad(uint16 v) { return v * (M_PI / 16384.0f); }
+	inline static uint16 PackFloat(float f, float maxValue) { return f * (16384.0f / maxValue); }
+	inline static float UnpackFloat(uint16 v, float maxValue) { return v * (maxValue / 16384.0f); }
+
+	void OnPreRender(sPed* pPed);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+static_assert(sizeof(sPedIKSync) == 22, "error size sPedIKSync");
+
+
+enum ePedAnimSync
+{
+	MP_PKTD_PED_ANIM_EQUAL          = 0,
+	MP_PKTD_PED_ANIM_BLEND_AMOUNT   = BIT(0), // m_fBlendAmount
+	MP_PKTD_PED_ANIM_BLEND_DELTA    = BIT(1), // m_fBlendDelta
+	MP_PKTD_PED_ANIM_CURRENT_TIME   = BIT(2), // m_fCurrentTime
+	MP_PKTD_PED_ANIM_SPEED          = BIT(3), // m_fSpeed
+	MP_PKTD_PED_ANIM_GROUP_ID       = BIT(4), // m_nGroupId
+	MP_PKTD_PED_ANIM_ANIM_ID        = BIT(5), // m_nAnimId
+	MP_PKTD_PED_ANIM_FLAGS_LOW      = BIT(6), // m_nFlags low word
+	MP_PKTD_PED_ANIM_FLAGS_HIGH     = BIT(7), // m_nFlags high word
+	MP_PKTD_PED_ANIM_FULL           = -1,   // full diff
+};
+
+struct sPedAnimSync {
+public:
+	float m_fBlendAmount;
+	float m_fBlendDelta; // how much blendAmount changes over time
+	float m_fCurrentTime;
+	float m_fSpeed;
+	int16 m_nGroupId;  // ID of CAnimBlendAssocGroup this is in
+	int16 m_nAnimId;
+	int32 m_nFlags; // eAnimAssocFlags
+};
+static_assert(sizeof(sPedAnimSync) == 24, "error size sPedAnimSync");
+
+struct sPedSync : sElementPhysicalSync {
+public:
+	int16 m_nVehicleID;
+	uint16 m_nHealth;
+	uint8 m_nPedState; // PedState
+	uint8 m_nObjective; // eObjective
+	uint8 m_nPedType; // ePedType
+	uint8 m_eCurWeaponType; // eWeaponType
+	float m_fRotationCur;
+	float m_fRotationDest;
+	sPedIKSync m_CompressedPedIK;
+	uint8 m_nAnimCount;
+	//uint8 field_D7; // pad
+	sPedAnimSync m_aPedAnims[NUM_MULTIPLAYER_SYNC_ANIMS];
+	bool m_bBodyPartJustCameOff;
+	bool m_bIsPedDieAnimPlaying;
+	int16 m_nPlayerTeam;
+	uint8 m_bPhys_lvcs_unk_1; // bool?
+	int8 m_nPeerLockOnMG;
+	int16 m_nSurfaceTouched; // eSurfaceType
+	uint8 m_nMoveState; // eMoveState
+	uint8 m_eCurWeaponState; // eWeaponState
+
+	// LVCS Flags B  wtf? This is stupid, sElementPhysicalSync already has it!
+	union
+	{
+		struct
+		{
+			uint8 b154_1 : 1;
+			uint8 bHasBlipPhys : 1;
+			uint8 b154_4 : 1;
+			uint8 bNoRadarForEnemy : 1;
+			uint8 b154_10 : 1;
+			uint8 b154_20 : 1; // has gta element?
+			uint8 b154_40 : 1;
+			uint8 b154_80 : 1;
+		};
+		uint8 m_nPedPhys_lvcs_unk_flagsB; // added prefix Ped
+	};
+
+	//uint8 field_15B[5]; // pad?
+
+	sPedSync();
+	sPedSync(CPed* pPed);
+	sPedSync(const sPedSync& other);
+	~sPedSync() override;
+
+	bool Compare(const sPedSync& other);
+	void CopyAnimations(RpClump* clump);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PED; }
+#endif
+
+	inline int16 GetVehicleID() { return m_nVehicleID; }
+	inline bool InVehicle() { return GetVehicleID() != -1; }
+	inline bool Dead(void) { return m_nPedState == PedState::PED_DEAD; }
+	inline bool Dying(void) { return m_nPedState == PedState::PED_DIE; }
+	inline bool DyingOrDead(void) { return m_nPedState == PedState::PED_DIE || m_nPedState == PedState::PED_DEAD; }
+};
+
+#pragma pack(push, 1)
+struct tPedSyncsDeltas
+{
+	uint32 nPedDiff;	// ePedSync 0-27 bits
+	union
+	{
+		uint64 nAnimDiff;	// ePedAnimSync 8 bit * NUM_MULTIPLAYER_SYNC_ANIMS 5 = 40 bit
+		uint8 aAnimDiff[NUM_MULTIPLAYER_SYNC_ANIMS]; // ePedAnimSync
+	};
+	uint16 nIkDiff;		// ePedIKSync 0-9 bits
+
+	inline void SetEqual()
+	{
+		memset(this, ePedSync::MP_PKTD_PED_EQUAL, sizeof(tPedSyncsDeltas));
+		//nPedDiff = ePedSync::MP_PKTD_PED_EQUAL;
+		//nAnimDiff = ePedAnimSync::MP_PKTD_PED_ANIM_EQUAL;
+		//for (uint32 i = 0; i < NUM_MULTIPLAYER_SYNC_ANIMS; i++)
+		//	aAnimDiff[i] = ePedAnimSync::MP_PKTD_PED_ANIM_EQUAL;
+		//nIkDiff = ePedIKSync::MP_PKTD_PED_IK_EQUAL;
+	}
+
+	inline void SetDifference()
+	{
+		memset(this, static_cast<uint32>(ePedSync::MP_PKTD_PED_FULL), sizeof(tPedSyncsDeltas)); // 0xFFFFFFFF
+		//nPedDiff = ePedSync::MP_PKTD_PED_FULL;
+		//nAnimDiff = ePedAnimSync::MP_PKTD_PED_ANIM_FULL;
+		//for (uint32 i = 0; i < NUM_MULTIPLAYER_SYNC_ANIMS; i++)
+		//	aAnimDiff[i] = ePedAnimSync::MP_PKTD_PED_ANIM_FULL;
+		//nIkDiff = ePedIKSync::MP_PKTD_PED_IK_FULL;
+	}
+};
+static_assert(sizeof(tPedSyncsDeltas) == 14, "sizeof(tPedSyncsDeltas)");
+#pragma pack(pop)
+
+class cPedMG : public cPhysicalMG {
+public:
+	eWeaponType m_storedWeapon;
+	RpAtomic* m_pWeaponModel;
+	CFire* m_pFire;
+	float field_17C;
+	//
+	uint16 m_nTime;
+	float field_1A4;
+#ifndef GTA_LIBERTY
+	CRGBA m_aColors[NUM_PED_COLOURS]; // 0x1A8
+#endif
+#ifdef DEBUG_MULTIGAME
+	const char* szDebugMessages[10];
+#endif
+
+	cPedMG(sElement* elem);
+
+	~cPedMG() override;
+	void SetModelIndex(uint32 id) override;
+	void PreRender(void) override;
+	void Render(void) override;
+	void UpdateAnim(void) override;
+	bool SetupLighting(void) override;
+	void RemoveLighting(bool reset) override;
+
+	void AddWeaponModel(int32 model);
+	void RemoveWeaponModel(int32 model);
+	bool IsLocalPlayerPed();
+
+	inline void Respawn() { if (m_pFire) m_pFire->Extinguish(); }
+#ifdef DEBUG_MULTIGAME
+	inline const char** GetDebugMessages() { return szDebugMessages; }
+#endif
+};
+
+PedState GetPedState(CPhysical* pPed);
+
+struct sPed : sElementPhysical {
+public:
+	uint16 m_nPedTime; // recheck
+	//int8 m_pad1[2];
+	CPedStats* m_pedStats;
+	float m_headingRate;
+	AssocGroupId m_animGroup;
+	AnimBlendFrameData* m_pFrames[PED_NODE_MAX];
+	//int8 m_unk1[2];
+	int8 m_nCopModelIndex;
+	//int8 m_unk2[1];
+	int16 m_nTeamID;
+	bool m_bHasReload;
+	bool m_bHasShot;
+	CVector2D m_vecAnimMoveDelta;
+
+	static std::vector<sPed*> ms_peds;
+	static int32 ms_nNumberOfSyncedPeds;
+
+	sPed();
+	sPed(CPed* ped);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sPed::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sPed() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PED; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void UpdateDelta(sElementSync* pSync, uint16 nTimeDelta) override;
+	void ApplyDeltaState(sElementSync* pSync, uint16 nTimeDelta) override;
+	void InterpolateDeltaState(sElementSync* pSyncA, sElementSync* pSyncB, float fDelta) override;
+	bool IsTransferable(void) override;
+	void TransferEntity(int16 nDestPlayer) override;
+
+	// Ped main
+	void CompareSyncState(tPedSyncsDeltas* pDiff, sPedSync* pSync, sPedSync* pLastSync, uint32 nDelta);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sPedSync* pSync, sPedSync* pLastSync, uint32 nDelta);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sPedSync* pSync, tPedSyncsDeltas* pDiff);
+
+	// Anim
+	uint8 CompareAnimSyncState(sPedAnimSync* pSync, sPedAnimSync* pLastSync, int32 nDelta); // old name GetAnimDelta()
+	void PerformWriteAnimSync(sWriteSyncStream* pSyncStream, sPedAnimSync* pSync, uint8 nDiffMask);
+	void ReadAnimSyncFromStream(sReadSyncStream* pSyncStream, sPedAnimSync* pOutSync);
+
+	bool IsPedHeadAbovePos(float fZOffset);
+	bool GetPedBoneWorldPosition(CVector& pos, int32 nNode); // PedNode
+	int16 GetTeamID() { return m_nTeamID; }
+	void SetTeamID(int16 id) { m_nTeamID = id; }
+	void OnPreRender(uint16 nTime);
+	void UpdateAnim(uint16 nTime, float fDelta);
+
+	inline void Respawn() { if (m_pPhyElem) ((cPedMG*)m_pPhyElem)->Respawn(); }
+};
+
+------------------------- "sPickup.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/events/public.h"
+#include "multiplayer/elements/sElement.h"
+
+enum ePowerupType
+{
+	POWERUP_NONE = (0),
+	QUAD_DAMAGE  = BIT(0), // MEGA_DAMAGE
+	REGENRATOR   = BIT(1),
+	INVISIBLE    = BIT(2),
+	KILL_FENZY   = BIT(3),
+	UBER_PICKUP  = BIT(4),
+#ifndef GTA_LIBERTY
+	FLAGBALL     = BIT(5),
+#endif
+};
+
+enum ePickupSync
+{
+	MP_PKTD_PICKUP_EQUAL     = 0,
+	MP_PKTD_PICKUP_BASE      = BIT(0), // m_eModelIndex, m_nQuantity, m_eType
+	MP_PKTD_PICKUP_POSITION  = BIT(1), // m_vecPos
+	MP_PKTD_PICKUP_REMOVED   = BIT(2), // m_bRemoved
+	MP_PKTD_PICKUP_PICKUP_BY = BIT(3), // m_nPickupBy
+	MP_PKTD_PICKUP_FULL_DIFF = -1,     // full diff u8 0xFF
+};
+
+
+// forward declaration
+class CPickup; // avoid cyclic dependency
+
+struct sPickupSync : sElementSync {
+private:
+	//int8 m_nPad1[8];
+	CVector m_vecPos;
+public:
+	bool m_bRemoved;
+	int8 m_nPickupBy;
+	//int8 m_nPad2[14];
+
+	sPickupSync();
+	sPickupSync(CPickup* pSrc);
+	sPickupSync(const sPickupSync& other); // inlined
+	~sPickupSync() override;
+
+	bool Compare(const sPickupSync& other);
+	//bool operator==(const sPickupSync& other); // old because it doesn't check all sync fields
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+	inline CVector& GetPosition() { return m_vecPos; }
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PICKUP; }
+#endif
+};
+
+struct sPickup : sElement {
+private:
+	int32 m_nPickHandle;
+	uint8 m_eType;
+	uint8 m_nQuantity; // in CPickup uint32!
+	int16 m_eModelIndex;
+	bool m_bPickupedUp;
+	//int8 m_nPad0;
+	uint16 m_nExpireTime;
+	uint16 m_nEventTime;
+	//int8 m_nPad1[2];
+	int32 m_nPickupBy;
+public:
+
+	sPickup();
+	sPickup(int32 handle);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sPickup::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sPickup() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PICKUP; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+
+
+	void RequestCollect(uint16 time, int32 who);
+#ifndef GTA_LIBERTY
+	void Collect(int16 modelIndex);
+#else
+	void Collect();
+#endif
+
+	uint8 CompareSyncState(sPickupSync* pSync, sPickupSync* pLastSync); // inline
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sPickupSync* pSync, sPickupSync* pLastSync); // PerformWriteSyncDelta?
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sPickupSync* pSync, uint8 nDiffMask);
+};
+
+void mg_pickup_send_on_collected(sElement* elem);
+
+------------------------- "sPlane.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/elements/sAutomobile.h"
+#ifndef GTA_LIBERTY
+#include "Plane.h"
+
+enum ePlaneSync
+{
+	MP_PKTD_PLANE_EQUAL               = 0,
+	MP_PKTD_PLANE_AUTOBASE            = BIT(0), // sAutomobileBaseSync
+	MP_PKTD_PLANE_ATTACK_LIFT         = BIT(1), // m_fAttackLift
+	MP_PKTD_PLANE_GEAR_DOWN_LIFT_MULT = BIT(2), // m_fGearDownLiftMult
+	MP_PKTD_PLANE_ENGINE_SPEED        = BIT(3), // m_fEngineSpeed
+	MP_PKTD_PLANE_YAW_CONTROL         = BIT(4), // m_fYawControl
+	MP_PKTD_PLANE_PITCH_CONTROL       = BIT(5), // m_fPitchControl
+	MP_PKTD_PLANE_ROLL_CONTROL        = BIT(6), // m_fRollControl
+	MP_PKTD_PLANE_THROTTLE_CONTROL    = BIT(7), // m_fThrottleControl
+	MP_PKTD_PLANE_LGEAR_ANGLE         = BIT(8), // m_fLGearAngle
+	MP_PKTD_PLANE_FULL                = -1,     // full diff
+};
+
+struct sPlaneSync : sAutomobileBaseSync
+{
+public:
+	float m_fAttackLift;
+	float m_fGearDownLiftMult;
+	float m_fEngineSpeed;
+	float m_fYawControl;
+	float m_fPitchControl;
+	float m_fRollControl;
+	float m_fThrottleControl;
+	float m_fLGearAngle;
+
+	sPlaneSync();
+	sPlaneSync(CPlane* pPlane);
+	sPlaneSync(const sPlaneSync& other);
+	~sPlaneSync() override;
+
+	bool Compare(const sPlaneSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PLANE; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tPlaneSyncsDeltas
+{
+	uint32 nPlaneDiff; // ePlaneSync
+	tAutomobileBaseSyncsDeltas tAutomobileBaseDiff;
+
+	inline void SetEqual()
+	{
+		tAutomobileBaseDiff.SetEqual(); // useless
+		nPlaneDiff = ePlaneSync::MP_PKTD_PLANE_EQUAL;
+		memset(this, ePlaneSync::MP_PKTD_PLANE_EQUAL, sizeof(tPlaneSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tAutomobileBaseDiff.SetDifference(); // useless
+		nPlaneDiff = ePlaneSync::MP_PKTD_PLANE_FULL;
+		memset(this, static_cast<uint32>(ePlaneSync::MP_PKTD_PLANE_FULL), sizeof(tPlaneSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tPlaneSyncsDeltas) == 36, "sizeof(tPlaneSyncsDeltas)");
+#pragma pack(pop)
+
+class cPlaneMG : public cAutomobileBaseMG {
+public:
+	float m_fPropellerAngle;
+
+	cPlaneMG(sElement* elem);
+
+	~cPlaneMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+
+	void DoHoverSuspensionRatios(void);
+};
+
+
+struct sPlane : sAutomobileBase {
+public:
+
+	sPlane();
+	sPlane(CPlane* pPlane);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sPlane::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sPlane() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PLANE; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void Initialise() override;
+	void SetupModel() override;
+
+	void CompareSyncState(sPlaneSync* pSync, sPlaneSync* pLastSync, uint32 nDelta, tPlaneSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sPlaneSync* pSync, tPlaneSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sPlaneSync* pSync, sPlaneSync* pLastSync, uint32 nDelta);
+
+#ifdef FIX_BUGS
+	void Fix();
+#endif
+};
+#endif
+
+------------------------- "sPlayer.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "multiplayer/elements/sElement.h"
+
+enum ePlayerPressKey
+{
+	HORN         = BIT(0),
+	EXIT_VEHICLE = BIT(1),
+	LOOK_LEFT    = BIT(2),
+	LOOK_RIGHT   = BIT(3),
+};
+
+enum ePlayerSync
+{
+	MP_PKTD_PLR_EQUAL = 0,
+	MP_PKTD_PLR_POSX  = BIT(0), // vPos.x
+	MP_PKTD_PLR_POSY  = BIT(1), // vPos.y
+	MP_PKTD_PLR_POSZ  = BIT(2), // vPos.z
+	MP_PKTD_PLR_KEYS  = BIT(3), // bfKeyPress
+	MP_PKTD_PLR_CAMF  = BIT(4), // vCamFront
+	MP_PKTD_PLR_CAMS  = BIT(5), // vCamSource
+	MP_PKTD_PLR_CAMU  = BIT(6), // vCamUp
+	MP_PKTD_PLR_CAMV  = BIT(7), // fCamFov
+	MP_PKTD_PLR_PICK  = BIT(8), // m_nPickups
+	MP_PKTD_PLR_STAT  = BIT(9), // eWBState
+	MP_PKTD_PLR_FULL  = -1,     // full diff u16 0xFFFF
+};
+
+
+struct sPlayerSync : sElementSync {
+public:
+	//int8 m_nPad1[8];
+	CVector m_vPos;
+	uint8 m_nKeyPresses; // ePlayerPressKey
+	//int8 m_nPad2[15];
+	CVector m_vCamFront;
+	CVector m_vCamSource;
+	CVector m_vCamUp;
+	float m_fCamFov;
+	int16 m_eWBState;
+	uint8 m_nPickups; // ePowerupType
+	//int8 m_nPad3[9];
+
+	sPlayerSync();
+	// sElementSync.unk1 = 0; seems like sPlayerSync(const sPlayerSync& other), but avoid copy sElementSync OR! sPlayerSync(sPlayerSync other)
+	sPlayerSync(CVector vPos, uint8 nKeyPresses, CVector vCamFront, CVector vCamSource, CVector vCamUp, uint8 nPickups, int8 eWBState, float fCamFov);
+	sPlayerSync(const sPlayerSync& other); // inlined
+	~sPlayerSync() override;
+
+	bool Compare(const sPlayerSync& other);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PLAYER; }
+#endif
+};
+
+struct sPlayer : sElement {
+private:
+	int32 m_nBlipIndex;
+	//int8 m_nPad0[12];
+	CMGMatrix m_nMatrix; // seems CMatrix because bfOwner + pRwMatr
+	float m_fCamCosHFOV;
+	float m_fCamSinHFOV;
+	float m_fCamCosHFOVAspect; // m_fCamCosHFOVAdj
+	float m_fCamSinHFOVAspect; // m_fCamSinHFOVAdj
+public:
+
+	sPlayer();
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sPlayer::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sPlayer() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_PLAYER; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void RegisterSelfWithOwner(uint8 owner, uint16 id) override;
+
+	void OnPlayerRender() {}
+	void OnPlayerDelete() {}
+	CVector& GetPosition();
+	bool isPressingHorn();
+	bool isPressingExitVehicle();
+	bool isPositionInRadius(const CVector& pos, float radius, float maxDist);
+	bool IsEntityInRadius(CEntity* ent, float maxDist);
+	sPlayer* GetLockOnTarget();
+	int32 GetOwnerID() { return sElement::GetOwner(); }
+
+	uint16 CompareSyncState(sPlayerSync* pSync, sPlayerSync* pLastSync);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sPlayerSync* pSync, sPlayerSync* pLastSync);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sPlayerSync* pSync, uint16 nDiffMask);
+
+	inline int32 GetBlipIndex() { return m_nBlipIndex; }
+	inline float GetCamCosHFOV() { return m_fCamCosHFOV; }
+	inline float GetCamSinHFOV() { return m_fCamSinHFOV; }
+	inline float GetCamCosHFOVAspect() { return m_fCamCosHFOVAspect; }
+	inline float GetCamSinHFOVAspect() { return m_fCamSinHFOVAspect; }
+};
+
+------------------------- "sQuadBike.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "multiplayer/elements/sAutomobile.h"
+#ifndef GTA_LIBERTY
+#include "QuadBike.h"
+
+enum eQuadBikeSync
+{
+	MP_PKTD_QUAD_EQUAL    = 0,
+	MP_PKTD_QUAD_AUTOBASE = BIT(0), // sAutomobileBaseSync
+	MP_PKTD_QUAD_FULL     = -1,     // full diff
+};
+
+struct sQuadBikeSync : sAutomobileBaseSync
+{
+public:
+
+	sQuadBikeSync();
+	sQuadBikeSync(CQuadBike* pQuadBike);
+	sQuadBikeSync(const sQuadBikeSync& other);
+	~sQuadBikeSync() override;
+
+	bool Compare(const sQuadBikeSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_QUADBIKE; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tQuadBikeSyncsDeltas
+{
+	uint32 nQuadBikeDiff; // eQuadBikeSync
+	tAutomobileBaseSyncsDeltas tAutomobileBaseDiff;
+
+	inline void SetEqual()
+	{
+		tAutomobileBaseDiff.SetEqual(); // useless
+		//nQuadBikeDiff = eQuadBikeSync::MP_PKTD_QUAD_EQUAL;
+		memset(this, eQuadBikeSync::MP_PKTD_QUAD_EQUAL, sizeof(tQuadBikeSyncsDeltas));
+	}
+
+	inline void SetDifference()
+	{
+		tAutomobileBaseDiff.SetDifference(); // useless
+		//nQuadBikeDiff = eQuadBikeSync::MP_PKTD_QUAD_FULL;
+		memset(this, static_cast<uint32>(eQuadBikeSync::MP_PKTD_QUAD_FULL), sizeof(tQuadBikeSyncsDeltas)); // 0xFFFFFFFF
+	}
+};
+static_assert(sizeof(tQuadBikeSyncsDeltas) == 36, "sizeof(tQuadBikeSyncsDeltas)");
+#pragma pack(pop)
+
+class cQuadBikeMG : public cAutomobileBaseMG {
+public:
+
+	cQuadBikeMG(sElement* elem);
+
+	~cQuadBikeMG() override;
+	void PreRender(void) override;
+	void Render(void) override;
+};
+
+
+struct sQuadBike : sAutomobileBase {
+public:
+//#ifdef FIX_BUGS
+//	float m_aSuspensionSpringRatio[4];
+//#endif
+
+	sQuadBike();
+	sQuadBike(CQuadBike* pQuadBike);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sQuadBike::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sQuadBike() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_QUADBIKE; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void Initialise() override;
+	void SetupModel() override;
+
+	void CompareSyncState(sQuadBikeSync* pSync, sQuadBikeSync* pLastSync, uint32 nDelta, tQuadBikeSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sQuadBikeSync* pSync, tQuadBikeSyncsDeltas* pDiff);
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sQuadBikeSync* pSync, sQuadBikeSync* pLastSync, uint32 nDelta);
+
+#ifdef FIX_BUGS
+	void Fix();
+#endif
+};
+#endif
+
+------------------------- "sRadarBlip.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "Radar.h"
+
+#include "multiplayer/elements/sElement.h"
+
+enum eRadarBlipSyncDelta
+{
+	MP_PKTD_RADARBLIP_EQUAL      = 0,
+	MP_PKTD_RADARBLIP_POSITION   = BIT(0), // m_vecPos
+	MP_PKTD_RADARBLIP_RADIUS     = BIT(1), // m_Radius
+	MP_PKTD_RADARBLIP_PLAYERMASK = BIT(2), // m_nPlayerMaskMG
+	MP_PKTD_RADARBLIP_FULL       = -1,     // full diff
+};
+
+
+struct sRadarBlipSync : sElementSync {
+public:
+	sRadarTrace m_nTrace;
+
+	sRadarBlipSync();
+	sRadarBlipSync(sRadarTrace* blipTrace);
+	sRadarBlipSync(const sRadarBlipSync& other); // inlined
+	~sRadarBlipSync() override;
+
+	bool Compare(const sRadarBlipSync& other);
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_RADAR_BLIP; }
+#endif
+};
+
+struct sRadarBlip : sElement {
+public:
+	int32 m_nBlipIndex; // array idx for CRadar::ms_RadarTrace
+
+	sRadarBlip();
+	sRadarBlip(int32 nBlipIndex);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sRadarBlip::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sRadarBlip() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_RADAR_BLIP; }
+	void ApplyClientSync(uint16 nTime) override;
+	void Update(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+
+	uint8 CompareSyncState(sRadarBlipSync* pSync, sRadarBlipSync* pLastSync); // inline
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sRadarBlipSync* pSync, sRadarBlipSync* pLastSync);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sRadarBlipSync* pSync, uint8 nDiffMask);
+
+	void ClearBlip();
+};
+
+------------------------- "sSpriteBase.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "leeds/base/stringt.h"
+#include "multiplayer/elements/sElement.h"
+#include <vector>
+
+
+#ifndef GTA_LIBERTY
+
+enum eSpriteBaseSync
+{
+	MP_PKTD_SPR_BASE_EQUAL  = 0,
+	MP_PKTD_SPR_BASE_POS    = BIT(0), // m_posOld
+	MP_PKTD_SPR_BASE_SIZE_X = BIT(1), // m_Size.x
+	MP_PKTD_SPR_BASE_SIZE_Y = BIT(2), // m_Size.y
+	MP_PKTD_SPR_BASE_COLOR  = BIT(3), // m_color
+	MP_PKTD_SPR_BASE_ORDER  = BIT(4), // m_nOrder
+	MP_PKTD_SPR_BASE_FULL   = -1,	  // full diff
+};
+
+struct sSpriteBaseSync : sElementSync {
+public:
+	CRGBA m_color;
+	CVector2D m_posOld;
+	CVector2D m_Size;
+	float m_fOrder; // real float
+
+	sSpriteBaseSync();
+	sSpriteBaseSync(float posX, float posY, float width, float height);
+	sSpriteBaseSync(const sSpriteBaseSync& other);
+	~sSpriteBaseSync() override;
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	bool Compare(const sSpriteBaseSync& other);
+#endif
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+
+struct sSpriteBase : sElement {
+public:
+	static std::vector<sSpriteBase*> ms_vItems;
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sSpriteBase::Capability); }
+
+	sSpriteBase();
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sSpriteBase() override;
+	void ApplyClientSync(uint16 time) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	virtual void OnHudPrint() = 0;
+
+	static void Terminate();
+	static void UpdateAll();
+
+
+	CRGBA* GetColour();
+	void SetColour(CRGBA colour);
+	float GetOrder();
+	void SetOrder(float fOrder);
+
+	void CompareSyncState(sSpriteBaseSync* pSync, sSpriteBaseSync* pLastSync, uint16* pDiffMask);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sSpriteBaseSync* pSync, uint16 nDiffMask);
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	CVector2D* GetPosOld();
+	void SetPosOld(CVector2D pos);
+	CVector2D* GetSize();
+	void SetSize(CVector2D size);
+#endif
+};
+
+void mp_update_sprites();
+#endif
+
+------------------------- "sSyncStream.h" -------------------------
+#include "common.h"
+#include "net/packet.h"
+#include "base/stringt.h"
+
+//#ifdef _DEBUG
+//static uint8* g_pLogCurrentReadStream = nil;
+//static uint32 g_nLogLastBufferSize = 0;
+//#define LOG_READ_POINTER(size) \
+//    do { \
+//        if (!(g_pLogCurrentReadStream && \
+//              m_pBuffer >= g_pLogCurrentReadStream && \
+//              m_pBuffer < g_pLogCurrentReadStream + g_nLogLastBufferSize)) { \
+//            g_pLogCurrentReadStream = m_pBuffer; \
+//            g_nLogLastBufferSize = size; \
+//			SetConsoleColor(5); \
+//            debug("%-12s(Read: 0x%p size: %d) =[0]=> 0x%02X\n", __func__, m_pBuffer, size, *m_pBuffer); \
+//			SetConsoleColor(6); \
+//        } \
+//    } while(0)
+//static uint8* g_pLogCurrentWriteStream = nil;
+//static uint32 g_nLogLastWriteBufferSize = 0;
+//#define LOG_WRITE_POINTER(size) \
+//    do { \
+//        uint8* _wptr = Tellg(); \
+//        if (!(_wptr && g_pLogCurrentWriteStream && \
+//              _wptr >= g_pLogCurrentWriteStream && \
+//              _wptr < g_pLogCurrentWriteStream + g_nLogLastWriteBufferSize)) { \
+//            g_pLogCurrentWriteStream = _wptr; \
+//            g_nLogLastWriteBufferSize = size; \
+//            SetConsoleColor(3); \
+//            debug("%-12s(Write: 0x%p size: %d)\n", __func__, _wptr, size); \
+//            SetConsoleColor(6); \
+//        } \
+//    } while(0)
+#define SYNC_STREAM_CAN_READ(n)  if (!CanRead(n)) { debug("S%d\n", m_pBufferEnd - m_pBuffer); assert(false && "can't read from buffer"); return; }
+#define SYNC_STREAM_CAN_WRITE(n) if (pckt_size + n >= SYNC_WRITER_BUFFER_SIZE) { debug("S%d+%d\n", pckt_size, n); assert(false && "can't write to buffer"); return; }
+//#else
+#define LOG_READ_POINTER(size)
+#define LOG_WRITE_POINTER(size)
+//#define SYNC_STREAM_CAN_READ(n)
+//#define SYNC_STREAM_CAN_WRITE(n)
+//#endif
+
+class sReadSyncStream
+{
+public:
+	uint8 sequence;
+	uint8 m_pad1[3];
+	uint8* m_pBuffer;
+	uint8* m_pBufferEnd;
+
+	template<typename It>
+	sReadSyncStream(It first, It last) noexcept {
+		if (first == last) {
+			m_pBuffer = m_pBufferEnd = nil;
+			return;
+		}
+		m_pBuffer = &*first;
+		auto n = std::distance(first, last);
+		m_pBufferEnd = m_pBuffer + n;
+	}
+
+	sReadSyncStream() {}
+
+	// Read
+	void ReadVector(CVector& vec);
+	void ReadVector2D(CVector2D& vec2D);
+	void ReadString(base::string& string);
+	void ReadColour(CRGBA& colour); // 32 RGBA
+	void ReadColour24(CRGBA& colour); // 24 RGB
+	void ReadBool(bool& bVal);
+	void ReadI8(int8& nVal);
+	void ReadU8(uint8& nVal);
+	void ReadI16(int16& nVal);
+	void ReadU16(uint16& nVal);
+	void ReadI32(int32& nVal);
+	void ReadU32(uint32& nVal);
+	void ReadI64(int64& nVal);
+	void ReadU64(uint64& nVal);
+	void ReadFloat(float& fVal);
+	void ReadBuffer(uint8* pBuff, int32 nSize);
+
+	CVector ReadVector();
+	CVector2D ReadVector2D();
+	base::string ReadString();
+	CRGBA ReadColour(); // 32 RGBA
+	CRGBA ReadColour24(); // 24 RGB
+	bool ReadBool();
+	int8 ReadI8();
+	uint8 ReadU8();
+	int16 ReadI16();
+	uint16 ReadU16();
+	int32 ReadI32();
+	uint32 ReadU32();
+	int64 ReadI64();
+	uint64 ReadU64();
+	float ReadFloat();
+
+	// PEEK
+	void PeekVector(CVector& vec);
+	void PeekVector2D(CVector2D& vec2D);
+	void PeekString(base::string& string);
+	void PeekColour(CRGBA& colour);
+	void PeekBool(bool& bVal);
+	void PeekI8(int8& nVal);
+	void PeekU8(uint8& nVal);
+	void PeekI16(int16& nVal);
+	void PeekU16(uint16& nVal);
+	void PeekI32(int32& nVal);
+	void PeekU32(uint32& nVal);
+	void PeekI64(int64& nVal);
+	void PeekU64(uint64& nVal);
+	void PeekFloat(float& fVal);
+	void PeekBuffer(uint8* pBuff, int32 nSize);
+
+	CVector PeekVector();
+	CVector2D PeekVector2D();
+	base::string PeekString();
+	CRGBA PeekColour();
+	bool PeekBool();
+	int8 PeekI8();
+	uint8 PeekU8();
+	int16 PeekI16();
+	uint16 PeekU16();
+	int32 PeekI32();
+	uint32 PeekU32();
+	int64 PeekI64();
+	uint64 PeekU64();
+	float PeekFloat();
+
+	void DumpContents();
+
+	inline bool IsEmpty() { return m_pBuffer == m_pBufferEnd; }
+	inline uint32 GetAvailableSize() { return m_pBufferEnd - m_pBuffer; }
+	inline bool CanRead(uintptr bytes) const { return (uintptr)(m_pBufferEnd - m_pBuffer) >= bytes; }
+	inline void AddLength(uintptr nLength) { m_pBuffer += nLength; }
+	inline void Seekg(uint8* pBuffer) { m_pBuffer = pBuffer; }
+	inline uint8* Tellg() { return m_pBuffer; }
+};
+
+// figure out write crash
+#define SYNC_WRITER_BUFFER_SIZE (1024 * 32) // custom peak stack 32kb, todo if not enough mean orig size + malloc/free stuff? re3 more peddensity
+//#define SYNC_WRITER_BUFFER_SIZE (2048 + 6) // max UINT16_MAX 6 is pckt_game_state, size from stackmap cInterestZone::SendGameState, todo? make this shit temlate size
+// SYNC_WRITER_BUFFER_SIZE can be 1024 +6? as MP_PACKET_SPLIT_SIZE
+class sWriteSyncStream : public net::pckt
+{
+public:
+	uint8 buffer[SYNC_WRITER_BUFFER_SIZE]; // data
+	
+	// Write
+	void WriteVector(const CVector& vec);
+	void WriteVector2D(const CVector2D& vec2D);
+	void WriteString(const base::string& string);
+	void WriteColour(const CRGBA& colour); // 32 RGBA
+	void WriteColour24(const CRGBA& colour); // 24 RGB
+	void WriteBool(bool bVal);
+	void WriteI8(int8 nVal);
+	void WriteU8(uint8 nVal);
+	void WriteI16(int16 nVal);
+	void WriteU16(uint16 nVal);
+	void WriteI32(int32 nVal);
+	void WriteU32(uint32 nVal);
+	void WriteI64(int64 nVal);
+	void WriteU64(uint64 nVal);
+	void WriteFloat(float fVal);
+	void WriteBuffer(uint8* pBuff, int32 nSize);
+
+	void DumpContents();
+
+	inline sWriteSyncStream() { Init(); };
+	inline void Init() { Seekg(static_cast<uint16>(sizeof(net::pckt))); };
+	inline uint16 GetLength() { return pckt_size; }
+	//inline uint8* GetBuffer() { return reinterpret_cast<uint8*>(this) + static_cast<uint16>(sizeof(net::pckt)); }
+	inline uint8* GetBuffer() { return buffer; } // !!! Warn payload buffer, not from start
+	inline uint8* ToRaw() { return (uint8*)this; }
+	inline uint8* CalcPos(uint32 size) { return ToRaw() + size; }
+	inline uint16 GetAvailableSize() { return SYNC_WRITER_BUFFER_SIZE - pckt_size; }
+	inline void AddLength(uint16 nLength) { pckt_size += nLength; }
+	inline void Seekg(uint16 nLength) { pckt_size = nLength; }
+	inline uint8* Tellg() { return reinterpret_cast<uint8*>(this) + pckt_size; }
+};
+
+------------------------- "sTextSprite.h" -------------------------
+#pragma once
+
+#include "common.h"
+
+#include "leeds/base/stringt.h"
+#ifdef GTA_LIBERTY
+#include "multiplayer/elements/sElement.h"
+#else
+#include "multiplayer/elements/sSpriteBase.h"
+#endif
+#include <vector>
+
+enum eTextSpriteSync
+{
+	MP_PKTD_TXT_SPR_EQUAL      = 0,
+	MP_PKTD_TXT_SPR_BASE       = BIT(0), // guessed, like netmeter in vcs
+	MP_PKTD_TXT_SPR_TEXT       = BIT(1), // m_sText
+	MP_PKTD_TXT_SPR_STYLE      = BIT(2), // m_nStyle
+	MP_PKTD_TXT_SPR_SCALE      = BIT(3), // m_scale
+	MP_PKTD_TXT_SPR_WRAP_X     = BIT(4), // m_nWrapX
+	MP_PKTD_TXT_SPR_POS_SCALED = BIT(5), // m_posScaled
+	MP_PKTD_TXT_SPR_POS        = BIT(6), // m_pos
+	MP_PKTD_TXT_SPR_ALIGN      = BIT(7), // m_eAlign
+	MP_PKTD_TXT_SPR_FLASH      = BIT(8), // m_nFlash
+	MP_PKTD_TXT_SPR_FULL       = -1,	 // full diff
+};
+
+#ifdef GTA_LIBERTY
+struct sTextSpriteSync : sElementSync
+#else
+struct sTextSpriteSync : sSpriteBaseSync
+#endif
+{
+public:
+#ifdef GTA_LIBERTY
+	CRGBA m_color;
+	CVector2D m_posOld;
+	int32 m_nOrder;
+#endif
+	base::string m_sText;
+	uint8 m_nStyle;
+	//uint8 field_29[3]; // pad
+	CVector2D m_scale;
+	int32 m_nWrapX;
+	uint8 m_eAlign; // vcs 0, 1, 2
+	//uint8 field_39[3]; // pad
+	CVector2D m_posScaled;
+	CVector2D m_pos;
+	int32 m_nFlash;
+	bool m_bCanShow;
+	//uint8 field_51[3]; // pad
+
+	sTextSpriteSync();
+	sTextSpriteSync(uint8 align, float posX, float posY);
+	sTextSpriteSync(const sTextSpriteSync& other); // inlined
+	~sTextSpriteSync() override;
+
+	bool Compare(const sTextSpriteSync& other);
+	void UpdateDelta(uint16 nTimeDelta);
+	void Print();
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+
+#ifdef MULTIGAME_ELEMENTS_IMPROVEMENTS
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_TEXT; }
+#endif
+};
+
+#pragma pack(push, 1)
+struct tTextSpriteSyncsDeltas
+{
+	uint16 nTextSpriteDiff; // eTextSpriteSync
+	uint16 nBaseSpriteDiff; // eSpriteBaseSync
+
+	inline void SetEqualTextSprite()
+	{
+		memset(this, eTextSpriteSync::MP_PKTD_TXT_SPR_EQUAL, sizeof(tTextSpriteSyncsDeltas));
+		//nTextSpriteDiff = eTextSpriteSync::MP_PKTD_TXT_SPR_EQUAL;
+		//nBaseSpriteDiff = eSpriteBaseSync::MP_PKTD_SPR_BASE_EQUAL;
+	}
+
+	inline void SetDifferenceTextSprite()
+	{
+		memset(this, static_cast<uint32>(eTextSpriteSync::MP_PKTD_TXT_SPR_FULL), sizeof(tTextSpriteSyncsDeltas)); // 0xFFFFFFFF
+		//nTextSpriteDiff = eTextSpriteSync::MP_PKTD_TXT_SPR_FULL;
+		//nBaseSpriteDiff = eSpriteBaseSync::MP_PKTD_SPR_BASE_FULL;
+	}
+};
+static_assert(sizeof(tTextSpriteSyncsDeltas) == 4, "sizeof(tTextSpriteSyncsDeltas)");
+#pragma pack(pop)
+
+#ifdef GTA_LIBERTY
+struct sTextSprite : sElement
+#else
+struct sTextSprite : sSpriteBase
+#endif
+{
+#ifdef GTA_LIBERTY
+private:
+	static std::vector<sTextSprite*> ms_vItems;
+#endif
+public:
+
+	sTextSprite();
+	sTextSprite(int32 nPeerID, uint8 align, float x, float y);
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sTextSprite::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sTextSprite() override;
+	sElementSync* CreateSync() override;
+	void DisposeSync(sElementSync* pSync) override;
+	sElementSync* CreateSyncFromOther(sElementSync* pSync) override;
+	bool HasSyncChanged(sElementSync* pSyncA, sElementSync* pSyncB) override;
+	eElementType GetType() override { return eElementType::ELEMENT_TYPE_TEXT; }
+	void ApplyClientSync(uint16 nTime) override;
+	bool WriteSyncToStream(sWriteSyncStream* pSyncStream, uint16 nSyncWriteTime, uint16 nSyncLastTime) override;
+	void ReadSyncFromStream(sReadSyncStream* pSyncStream, sElementSync* pOutSync) override;
+	void UpdateDelta(sElementSync* pSync, uint16 nTimeDelta) override;
+	void OnHudPrint() override;
+
+
+	void CompareSyncState(sTextSpriteSync* pSync, sTextSpriteSync* pLastSync, tTextSpriteSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sTextSpriteSync* pSync, tTextSpriteSyncsDeltas diff); // not pDiff kek
+	bool WriteSyncDelta(sWriteSyncStream* pSyncStream, sTextSpriteSync* pSync, sTextSpriteSync* pLastSync);
+
+#ifdef GTA_LIBERTY
+	CRGBA* GetColour();
+	void SetColour(CRGBA value);
+	int32 GetOrder();
+	void SetOrder(int32 value);
+#endif
+	int32 GetFlash();
+	void SetFlash(int32 value);
+	CVector2D* GetScale();
+	void SetScale(float x, float y);
+	uint8 GetStyle();
+	void SetStyle(uint8 nStyle);
+	int32 GetWrapX();
+	void SetWrapX(int32 nWrapX);
+	uint8 GetAlign();
+	void SetAlign(uint8 eAlign);
+	base::string* GetText();
+	void SetText(base::string& text);
+	void SetPos(int32 x, int32 y, float scale);
+	CVector2D* GetPos();
+	
+#ifdef GTA_LIBERTY
+	static void Terminate();
+	static void UpdateAll();
+#endif
+};
+
+#ifdef GTA_LIBERTY
+void mp_update_sprites();
+#endif
+
+------------------------- "sVehicle.h" -------------------------
+#pragma once
+
+#include "common.h"
+#include "Fire.h"
+#include "Vehicle.h"
+#include "Skidmarks.h"
+
+#include "multiplayer/elements/sElementPhysical.h"
+
+enum
+{
+	NUM_MULTIPLAYER_SYNC_WHEELS = NUM_CARWHEELS,
+};
+
+enum eAutoPilotSync
+{
+	MP_PKTD_VEH_AP_EQUAL	     = 0,
+	MP_PKTD_VEH_AP_ROUTE_NODES   = BIT(0), // m_nNextRouteNode, m_nCurrentRouteNode, m_nNextNextRouteNode, m_nPrevRouteNode
+	MP_PKTD_VEH_AP_PATH_NODES    = BIT(1), // m_nNextPathNodeInfo, m_nCurrentPathNodeInfo, m_nNextNextPathNodeInfo, m_nPreviousPathNodeInfo + directions
+	MP_PKTD_VEH_AP_LANES         = BIT(2), // m_nNextLane, m_nCurrentLane, m_nNextNextLane, m_nPrevLane
+	MP_PKTD_VEH_AP_SPEEDS        = BIT(4), // m_nCruiseSpeed, m_nMaxTrafficSpeed
+	MP_PKTD_VEH_AP_CAR_MISSION   = BIT(5), // m_nCarMission
+	MP_PKTD_VEH_AP_DRIVING_STYLE = BIT(6), // m_nDrivingStyle
+	MP_PKTD_VEH_AP_TIME_CURVE	 = BIT(7), // m_nTimeToSpendOnCurrentCurve, m_nTimeEnteredCurve
+	MP_PKTD_VEH_AP_FULL          = -1,	   // full diff
+};
+
+enum eVehicleSync
+{
+	MP_PKTD_VEH_EQUAL              = 0,
+	MP_PKTD_VEH_STEER_ANGLE        = BIT(0),  // m_fSteerAngle
+	MP_PKTD_VEH_GAS_PEDAL          = BIT(1),  // m_fGasPedal
+	MP_PKTD_VEH_BRAKE_PEDAL        = BIT(2),  // m_fBrakePedal
+	MP_PKTD_VEH_HANDBRAKE_HORN     = BIT(3),  // m_bIsHandbrakeOn, m_nCarHornTimer
+	MP_PKTD_VEH_STATUS             = BIT(4),  // m_nStatus
+	MP_PKTD_VEH_CHANGE_GEAR_TIME   = BIT(5),  // m_fChangeGearTime
+	MP_PKTD_VEH_CURRENT_GEAR_FLAGS = BIT(6),  // m_nCurrentGear, m_nFlags (car jacker, engine on, etc)
+	MP_PKTD_VEH_WHEEL0             = BIT(7),  // 0x80
+	MP_PKTD_VEH_WHEEL1             = BIT(8),  // 0x100
+	MP_PKTD_VEH_WHEEL2             = BIT(9),  // 0x200
+	MP_PKTD_VEH_WHEEL3             = BIT(10), // 0x400
+	MP_PKTD_VEH_SKIDMARK_FLAGS     = BIT(11), // m_nSkidmarkFlags
+	MP_PKTD_VEH_COLORS             = BIT(12), // model index + colors
+	MP_PKTD_VEH_PHYSICAL           = BIT(13), // 0x2000
+	MP_PKTD_VEH_HEALTH             = BIT(14), // m_fHealth
+	MP_PKTD_VEH_AUTOPILOT          = BIT(15), // 0x8000
+	MP_PKTD_VEH_DRIVER_ID          = BIT(16), // m_nDriverID
+	MP_PKTD_VEH_PLAYER_ID          = BIT(17), // m_nPlayerID
+	MP_PKTD_VEH_DRIVER_TEAM        = BIT(18), // m_nDriverTeam
+	MP_PKTD_VEH_LAST_DAMAGE        = BIT(19), // m_fLastDamageAmount, m_nLastDamagePlayerID
+	MP_PKTD_VEH_SIREN_ALARM        = BIT(20), // m_bSirenOrAlarm
+	MP_PKTD_VEH_CREATED_BY         = BIT(21), // VehicleCreatedBy
+	MP_PKTD_VEH_DOOR_LOCK          = BIT(22), // m_nDoorLock
+	MP_PKTD_VEH_FULL               = -1,	  // full diff
+};
+#define MP_PKTD_VEH_WHEEL_MASK(wheelIndex) (BIT(7) << (wheelIndex))
+
+enum eWheelSync
+{
+	MP_PKTD_WHEEL_EQUAL      = 0,
+	MP_PKTD_WHEEL_TIMER      = BIT(0),  // m_aWheelTimer
+	MP_PKTD_WHEEL_STATE      = BIT(1),  // m_aWheelState
+	MP_PKTD_WHEEL_ROTATION   = BIT(2),  // m_aWheelRotation
+	MP_PKTD_WHEEL_POSITION   = BIT(3),  // m_aWheelPosition
+	MP_PKTD_WHEEL_SPEED      = BIT(4),  // m_aWheelSpeed
+	MP_PKTD_WHEEL_SUSPENSION = BIT(5),  // m_aSuspensionSpringRatio
+	MP_PKTD_WHEEL_SKIDMARK   = BIT(6),  // m_aWheelSkidmarkType
+	MP_PKTD_WHEEL_POINT_X    = BIT(7),  // CColPoint.x (0x80)
+	MP_PKTD_WHEEL_POINT_Y    = BIT(8),  // CColPoint.y (0x100)
+	MP_PKTD_WHEEL_POINT_Z    = BIT(9),  // CColPoint.z (0x200)
+	MP_PKTD_WHEEL_NORMAL_X   = BIT(10), // CColPoint.normal.x (0x400)
+	MP_PKTD_WHEEL_NORMAL_Y   = BIT(11), // CColPoint.normal.y (0x800)
+	MP_PKTD_WHEEL_NORMAL_Z   = BIT(12), // CColPoint.normal.z (0x1000)
+	MP_PKTD_WHEEL_POINT_W    = BIT(13), // CColPoint.point.w (0x2000)
+	MP_PKTD_WHEEL_SURFACE_A  = BIT(14), // CColPoint.surfaceA (0x4000)
+	MP_PKTD_WHEEL_PIECE_A    = BIT(15), // CColPoint.pieceA (0x8000)
+	MP_PKTD_WHEEL_SURFACE_B  = BIT(16), // CColPoint.surfaceB (0x10000)
+	MP_PKTD_WHEEL_PIECE_B    = BIT(17), // CColPoint.pieceB (0x20000)
+	MP_PKTD_WHEEL_FULL       = -1,	    // full diff
+};
+
+// TODO: LCS compat structs
+
+struct sAutoPilotSync {
+	// Node Info
+	uint32 m_nNextPathNodeInfo;
+	uint32 m_nCurrentPathNodeInfo;
+#ifndef GTA_LIBERTY
+	uint32 m_nPreviousPathNodeInfo;
+	uint32 m_nNextNextPathNodeInfo;
+#endif
+
+	int32 m_nTimeToSpendOnCurrentCurve;
+	int32 m_nTimeEnteredCurve;
+
+	// Route Node
+	int32 m_nNextRouteNode;
+	int32 m_nCurrentRouteNode;
+#ifndef GTA_LIBERTY
+	int32 m_nPrevRouteNode;
+	int32 m_nNextNextRouteNode;
+#endif
+
+	int32 field_28; // ?
+
+	// Lane
+	int8 m_nNextLane;
+	int8 m_nCurrentLane;
+#ifndef GTA_LIBERTY
+	int8 m_nPrevLane;
+	int8 m_nNextNextLane;
+#endif
+
+	// Direction
+	int8 m_nNextDirection;
+	int8 m_nNextNextDirection;
+#ifndef GTA_LIBERTY
+	int8 m_nCurrentDirection;
+	int8 m_nPreviousDirection;
+#endif
+
+	uint8 m_nCruiseSpeed;
+	uint8 m_nMaxTrafficSpeed; // AP float
+	uint8 m_nCarMission;
+	uint8 m_nDrivingStyle;
+
+	inline sAutoPilotSync() {}
+	sAutoPilotSync(CAutoPilot* pAutoPilot);
+	sAutoPilotSync(const sAutoPilotSync& other); // inlined
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+
+struct sVehicleSync : sElementPhysicalSync {
+public:
+	bool m_bSirenOrAlarm;
+	uint8 field_B1[3]; // pad
+	float m_fSteerAngle;
+	float m_fGasPedal;
+	float m_fBrakePedal;
+	bool m_bIsHandbrakeOn;
+	int8 m_nCarJacker; // bool?
+	uint8 m_nStatus;
+	uint8 m_nCarHornTimer;
+	uint8 m_nCurrentGear;
+	uint8 field_C5[3]; // pad
+	float m_fChangeGearTime;
+
+	// Flags 0xCC
+	uint8 bHasDriver : 1;
+	uint8 bIsDrivenByPlayer : 1;
+	uint8 bEngineOn : 1;
+	uint8 bIsDrowning : 1; // old bIsWreked
+	uint8 bCC_10 : 1; // unused
+	uint8 bCC_20 : 1; // unused
+	uint8 bCC_40 : 1; // unused
+	uint8 bCC_80 : 1; // unused
+
+	int8 m_nDriverTeam;
+	int8 m_nDriverID;
+	int8 m_nPlayerID;
+	int8 m_nLastDriverID;
+	uint8 m_aWheelTimer[NUM_MULTIPLAYER_SYNC_WHEELS]; // set to 4.0 when wheel is touching ground, then decremented
+	uint8 field_D5[3]; // pad
+	tWheelState m_aWheelState[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_aWheelRotation[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_aWheelPosition[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_aWheelSpeed[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_aSuspensionSpringRatio[NUM_MULTIPLAYER_SYNC_WHEELS];
+	CRGBA m_aColours[NUM_VEHICLE_COLOURS]; // guessed
+	CColPoint m_aWheelColPoints[NUM_MULTIPLAYER_SYNC_WHEELS];
+	eSkidmarkType m_aWheelSkidmarkType[NUM_MULTIPLAYER_SYNC_WHEELS];
+	uint8 m_nSkidmarkFlags; // 1111 SkidmarkUnk(HI)   1111 SkidmarkBloody(LO)
+	uint8 field_1C1[3]; // pad?
+	int32 field_1C4;
+	float m_fHealth;
+	float m_fLastDamageAmount;
+	uint8 m_nLastDamagePlayerID; // old m_nDamagedByPeerID
+	uint8 field_1D1[3]; // pad?
+	sAutoPilotSync AutoPilot;
+	uint8 VehicleCreatedBy;
+	uint8 field_20D[3]; // pad?
+	eCarLock m_nDoorLock;
+	int32 field_214; // m_aColours[2]?
+	int32 field_218;
+	int32 field_21C;
+
+	sVehicleSync();
+	sVehicleSync(CVehicle* pVeh);
+	sVehicleSync(const sVehicleSync& other); // inlined
+	~sVehicleSync() override;
+
+	bool Compare(const sVehicleSync& other);
+	bool HasDriver() { return bHasDriver; }
+
+#if !defined(FINAL) && !defined(MASTER)
+	void Dump();
+#endif
+};
+
+#pragma pack(push, 1)
+struct tVehicleSyncsDeltas
+{
+	uint32 nVehicleDiff;   // eVehicleSync
+	uint32 nPhysicalDiff;  // ePhysicalSync
+	uint32 nAutoPilotDiff; // eAutoPilotSync
+	uint32 aWheelDiff[NUM_MULTIPLAYER_SYNC_WHEELS];  // eWheelSync
+
+	inline void SetEqual()
+	{
+		memset(this, eVehicleSync::MP_PKTD_VEH_EQUAL, sizeof(tVehicleSyncsDeltas));
+		//nVehicleDiff = eVehicleSync::MP_PKTD_VEH_EQUAL;
+		//nPhysicalDiff = ePhysicalSync::MP_PKTD_PHY_EQUAL;
+		//nAutoPilotDiff = eAutoPilotSync::MP_PKTD_VEH_AP_EQUAL;
+		//for (uint32 i = 0; i < NUM_MULTIPLAYER_SYNC_WHEELS; i++)
+		//	aWheelDiff[i] = eWheelSync::MP_PKTD_WHEEL_EQUAL;
+	}
+
+	inline void SetDifference()
+	{
+		memset(this, static_cast<uint32>(eVehicleSync::MP_PKTD_VEH_FULL), sizeof(tVehicleSyncsDeltas)); // 0xFFFFFFFF
+		//nVehicleDiff = eVehicleSync::MP_PKTD_VEH_FULL;
+		//nPhysicalDiff = ePhysicalSync::MP_PKTD_PHY_FULL;
+		//nAutoPilotDiff = eAutoPilotSync::MP_PKTD_VEH_AP_FULL;
+		//for (uint32 i = 0; i < NUM_MULTIPLAYER_SYNC_WHEELS; i++)
+		//	aWheelDiff[i] = eWheelSync::MP_PKTD_WHEEL_FULL;
+	}
+};
+static_assert(sizeof(tVehicleSyncsDeltas) == 28, "sizeof(tVehicleSyncsDeltas)");
+#pragma pack(pop)
+
+class cVehicleMG : public cPhysicalMG {
+public:
+	CFire* m_pFire;
+	float m_fVelocityChangeForAudio;
+	float m_fGasPedalAudio;
+	eVehicleType m_vehType;
+
+	cVehicleMG(sElement* elem);
+
+	~cVehicleMG() override;
+	void SetModelIndex(uint32 id) override;
+	void PreRender(void) override;
+	void Render(void) override;
+	bool SetupLighting(void) override;
+	void RemoveLighting(bool reset) override;
+
+	void SetComponentAtomicAlpha(RpAtomic* atomic, int32 alpha);
+	int32 AddWheelDirtAndWater(CColPoint* colpoint, uint32 belowEffectSpeed);
+
+	inline bool IsCar(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_CAR; }
+	inline bool IsBoatOnly(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_BOAT; }
+	inline bool IsJetski(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_JETSKI; }
+	inline bool IsBoat(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_BOAT || IsJetski(); }
+	inline bool IsTrain(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_TRAIN; }
+	inline bool IsHeli(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_HELI; }
+	inline bool IsPlane(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_PLANE; }
+	inline bool IsBike(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_BIKE; }
+	inline bool IsFerry(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_FERRY; }
+	inline bool IsBmx(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_BMX; }
+	inline bool IsQuad(void) { return m_vehType == eVehicleType::VEHICLE_TYPE_QUAD; }
+};
+
+class CPed;
+
+struct sVehicle : sElementPhysical {
+public:
+	static int32 ms_nNumberOfSyncedVehicles;
+
+	CPed* m_pPed;
+	uint8 field_80[4]; // pad?
+#ifdef GTA_LIBERTY
+	uint8 m_currentColour1;
+	uint8 m_currentColour2;
+#else
+	CRGBA m_aColours[NUM_VEHICLE_COLOURS]; // 0x84 m_currentColour, vcs alpha read 0
+#endif
+	float m_aSuspensionSpringLength[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_aSuspensionLineLength[NUM_MULTIPLAYER_SYNC_WHEELS];
+	float m_fTraction;
+
+	sVehicle();
+//#ifdef FIX_BUGS
+//	sVehicle(CVehicle* pVehicle); // cant fixed because m_aSuspensionLineLength and etc in child structs CVehicle, so do it manual in every ctor's :/
+//#endif
+
+	static ElementCapability Capability() { return reinterpret_cast<ElementCapability>(sVehicle::Capability); }
+
+	ElementCapability GetCapability() override;
+	bool HasCapability(ElementCapability capability) override;
+	~sVehicle() override;
+	void ApplyClientSync(uint16 nTime) override;
+	void ReceiveEntity(uint8 nOwner, uint16 nID, uint16 nTime) override;
+	void UpdateDelta(sElementSync* pSync, uint16 nTimeDelta) override;
+	bool IsTransferable(void) override;
+	void TransferEntity(int16 nDestPlayer) override;
+#ifndef GTA_LIBERTY
+	virtual void Initialise();
+#endif
+	virtual void SetupModel() = 0; // old name SetupModelNodes, but its complex setup like vehicle ctor
+
+	bool TransferOccupants(int16 nDestPlayer);
+	void SetComponentVisibility(RwFrame* frame, uint32 flags);
+
+	// Vehicle main
+	void CompareSyncState(sVehicleSync* pSync, sVehicleSync* pLastSync, uint32 nDelta, tVehicleSyncsDeltas* pDiff);
+	void PerformWriteSync(sWriteSyncStream* pSyncStream, sVehicleSync* pSync, tVehicleSyncsDeltas* pDiff);
+	void ReadSyncFromStreamVehicle(sReadSyncStream* pSyncStream, sVehicleSync* pOutSync);
+
+	// AutoPilot
+	uint8 CompareAutoPilotSyncState(sAutoPilotSync* pSync, sAutoPilotSync* pLastSync);
+	void PerformWriteAutoPilotSync(sWriteSyncStream* pSyncStream, sAutoPilotSync* pSync, uint8 nDiffMask);
+	void ReadAutoPilotSyncFromStream(sReadSyncStream* pSyncStream, sAutoPilotSync* pOutSync);
+
+	// Wheel
+	uint32 CompareWheelSyncState(sVehicleSync* pSync, sVehicleSync* pLastSync, uint32 nWheel);
+	void PerformWriteWheelSync(sWriteSyncStream* pSyncStream, sVehicleSync* pSync, uint32 nWheel, uint32 nDiffMask);
+	void ReadWheelSyncFromStream(sReadSyncStream* pSyncStream, sVehicleSync* pOutSync, uint32 nWheel);
+};
+
+------------------------- "sWaypoint.h" -------------------------
+#include "common.h"
+
+#include <vector>
+#include <map>
+
+enum eWaypointType
+{
+	WAYPOINT_LAND = 0,
+	WAYPOINT_AIR,
+};
+
+struct sWaypoint;
+struct sWaypointElement {
+public:
+	uint16 m_nOwnerID;
+	uint16 m_nID;
+	bool m_bWasHit;
+	//int8 m_pad1[3];
+	uint32 field_8;
+	uint32 field_C;
+	CVector m_vecPos;
+	CVector m_vecLookAt;
+	CVector m_vecHitSize;
+	float m_fMarkerSize;
+	CRGBA m_Colour;
+	float m_fArrowHeight;
+	bool m_bShowArrow;
+	//int8 m_pad2[3];
+	uint32 m_nType;
+
+public:
+
+	sWaypointElement(int32 owner, uint16 id, CVector& pos, CVector& direction, CVector& hitSize, CRGBA colour, bool bShowArrow, float fMarkerSize, float fArrowHeight, int32 nType);
+	bool Update(sWaypoint* pWaypoint);
+
+};
+
+struct sWaypoint {
+public:
+	uint16 m_nCount;
+	std::map<uint16, std::pair<int32, bool>> m_RbWaypointTree; // id -> (owner, hit)
+	//int8 m_pad1[2];
+	std::vector<sWaypointElement*> m_WaypointElements;
+	bool m_bRaceArrowVisible;
+public:
+
+	sWaypoint();
+	//sWaypoint() : m_nCount(0), m_bRaceArrowVisible(true) {}
+	uint16 AddEntry(int32 nPlayerID, CVector& pos, CVector& direction, CVector& hitSize, CRGBA colour, bool bShowArrow, int32 nType, float fMarkerSize, float fArrowHeight);
+	void Remove(uint16 nWaypointID);
+	void RegisterHit(int32 nWaypointID);
+	void Update();
+	void SetRaceArrowVisible(bool visible) { m_bRaceArrowVisible = visible; }
+	inline bool GetRaceArrowVisible() { return m_bRaceArrowVisible; }
+	void Reset();
+	void Clear(int32 nOwnerID, int32 nWaypointID);
+
+	void OnSetWaypoint(net::pckt_set_waypoint& packet, int sender, uint16 time, bool fromLocalGame); // ID 52
+	void OnClearWaypoint(net::pckt_clear_waypoint& packet, int sender, uint16 time, bool fromLocalGame); // ID 53
+	void OnHitWaypoint(net::pckt_hit_waypoint& packet, int sender, uint16 time, bool fromLocalGame); // ID 54
+};
+
+#ifdef GTA_LIBERTY
+void prepare_waypoint_packet(net::pckt_set_waypoint& packet, uint16 id, CVector& pos, CVector& vecLookAt, CVector& hitSize, CRGBA colour, bool bShowArrow, float fMarkerSize, float fArrowHeight);
+#else
+void prepare_waypoint_packet(net::pckt_set_waypoint& packet, uint16 id, CVector& pos, CVector& vecLookAt, CVector& hitSize, CRGBA colour, bool bShowArrow, int nType, float fMarkerSize, float fArrowHeight);
+#endif
+
