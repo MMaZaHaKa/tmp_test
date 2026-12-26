@@ -128,16 +128,23 @@ void CWeapon::UpdateWeapons(void)
     CBulletInfo::Update();
 }
 
-
+// VCS: done
 void CWeapon::Initialise(eWeaponType type, int32 ammo)
 {
-    TODO();
+    if (type < WEAPONTYPE_UNARMED || type >= NUM_WEAPONTYPES)
+    {
+        type = WEAPONTYPE_UNARMED;
+        ammo = 0;
+    }
+
+    field_0 = 0;
     m_eWeaponType = type;
     m_eWeaponState = WEAPONSTATE_READY;
     m_nAmmoTotal = Min(ammo, 99999);
     m_nAmmoInClip = 0;
     Reload();
     m_nTimer = 0;
+
     int32 modelId = CWeaponInfo::GetWeaponInfo(m_eWeaponType)->m_nModelId;
     int32 model2Id = CWeaponInfo::GetWeaponInfo(m_eWeaponType)->m_nModel2Id;
 
@@ -1523,7 +1530,6 @@ void CWeapon::AddGunshell(CEntity* shooter, CVector const& source, CVector2D con
     }
 }
 
-
 void CWeapon::DoBulletImpact(CEntity* shooter, CEntity* victim, CVector* source, CVector* target, CColPoint* point, CVector2D ahead)
 {
     ASSERT(shooter != nil);
@@ -2001,6 +2007,33 @@ void CWeapon::DoBulletImpact(CEntity* shooter, CEntity* victim, CVector* source,
     BlowUpExplosiveThings(victim);
 }
 
+// VCS: done
+bool CWeapon::CheckBulletWaterCollision(CVector const& source, CVector const& target, CColPoint& point, bool hasHitSomething)
+{
+    if (target.z <= BULLET_WATER_OFFSET && (!hasHitSomething || point.point.z <= BULLET_WATER_OFFSET) && source.z > BULLET_WATER_OFFSET)
+    {
+        float t = (BULLET_WATER_OFFSET - source.z) / (target.z - source.z);
+        CVector testPos = source + (target - source) * t;
+
+        float waterZ;
+        if (CWaterLevel::GetWaterLevel(testPos.x, testPos.y, testPos.z, &waterZ, true))
+        {
+            if (!hasHitSomething || point.point.z < waterZ)
+            {
+                point.point.x = testPos.x;
+                point.point.y = testPos.y;
+                point.point.z = waterZ;
+                point.surfaceA = SURFACE_DEFAULT;
+                point.pieceA = 0;
+                point.surfaceB = SURFACE_WATER;
+                point.pieceB = 0;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
 
 bool CWeapon::FireShotgun(CEntity* shooter, CVector* fireSource)
 {
@@ -2069,7 +2102,6 @@ bool CWeapon::FireShotgun(CEntity* shooter, CVector* fireSource)
         bHasQuadDamage = true;
     }
 
-    //DoShotgunFire(shooter, fireSource, bHasQuadDamage, (bHasAttacker ? &attackerPos : nil), shooterAngle);
     DoShotgunFire(m_eWeaponType, shooter, fireSource, bHasQuadDamage, nil, shooterAngle);
 
 #ifdef GTA_NETWORK
@@ -2128,8 +2160,8 @@ void CWeapon::DoShotgunFire(eWeaponType type, CEntity* shooter, CVector* fireSou
             break;
     }
     bool statUpdated = false;
-    float halfAngleRange = angleRange / 2.f;
-    float angleBetweenTwoShot = angleRange / (shootsAtOnce - 1.f);
+    float halfAngleRange = angleRange / 2.0f;
+    float angleBetweenTwoShot = angleRange / (shootsAtOnce - 1.0f);
 
     for (int32 i = 0; i < shootsAtOnce; i++)
     {
@@ -2843,66 +2875,71 @@ bool CWeapon::TakePhotograph(CEntity* shooter)
 
     CSpecialFX::bSnapShotActive = true;
     CSpecialFX::SnapShotFrames = 0;
+    AudioManager.DirectlyEnqueueSample(SFX_CAMERA, 0, 0, 1, 22050, 127, 20, 0);
+
     bPhotographHasBeenTaken = true;
     CStats::PhotosTaken++;
 
-    DMAudio.PlayFrontEndSound(SFX_CAMERA, 127);
+    CVector camPos = TheCamera.GetPosition();
+    CVector camForward = TheCamera.GetForward();
 
     // Process Peds
-    for (int32 i = CPools::GetPedPool()->GetSize() - 1; i >= 0; i--) {
-        CPed* pPed = CPools::GetPedPool()->GetSlot(i);
-        if (!pPed)
+    for (int32 i = CPools::GetPedPool()->GetSize() - 1; i >= 0; i--)
+    {
+        CPed* ped = CPools::GetPedPool()->GetSlot(i);
+        if (!ped)
             continue;
 
-        if ((pPed->GetPosition() - TheCamera.GetPosition()).MagnitudeSqr() < SQR(125.0f)) {
-            CVector pedPos = pPed->GetPosition();
-            pedPos.z += 0.8f;
+        CVector pedPos = ped->GetPosition();
+        if ((pedPos - camPos).Magnitude() >= 125.0f)
+            continue;
 
-            RwV3d screenPos;
-            float screenW, screenH;
+        RwV3d screenPos;
+        float w, h;
+        CVector checkPos = pedPos + CVector(0.0f, 0.0f, 0.8f);
+        if (CSprite::CalcScreenCoors(checkPos, &screenPos, &w, &h, false))
+        {
+            if (screenPos.x > SCREEN_WIDTH * 0.1f && screenPos.x < SCREEN_WIDTH * 0.9f &&
+                screenPos.y > SCREEN_HEIGHT * 0.1f && screenPos.y < SCREEN_HEIGHT * 0.9f)
+            {
+                CColPoint colPoint;
+                CEntity* hitEntity = nil;
+                CVector rayStart = camPos + camForward * 2.0f;
 
-            if (CSprite::CalcScreenCoors(pedPos, &screenPos, &screenW, &screenH, false)) {
-                if (screenPos.x > SCREEN_WIDTH * 0.1f && screenPos.x < SCREEN_WIDTH * 0.9f &&
-                    screenPos.y > SCREEN_HEIGHT * 0.1f && screenPos.y < SCREEN_HEIGHT * 0.9f) {
-                    
-                    CVector source = TheCamera.GetForward() * 2.0f + TheCamera.GetPosition();
-                    CEntity* pFoundEnt = nil;
-                    CColPoint foundCol;
-
-                    if (!CWorld::ProcessLineOfSight(source, pedPos, foundCol, pFoundEnt, true, true, true, true, true, true, false, false) || 
-                        pFoundEnt == (CEntity*)pPed) {
-                        pPed->bHasBeenPhotographed = true;
-                    }
+                if (!CWorld::ProcessLineOfSight(rayStart, checkPos, colPoint, hitEntity, true, true, true, true, true, false, false, false) || hitEntity == shooter)
+                {
+                    ped->bHasBeenPhotographed = true;
                 }
             }
         }
     }
 
     // Process Vehicles
-    for (int32 i = CPools::GetVehiclePool()->GetSize() - 1; i >= 0; i--) {
-        CVehicle* pVeh = CPools::GetVehiclePool()->GetSlot(i);
-        if (!pVeh)
+    for (int32 i = CPools::GetVehiclePool()->GetSize() - 1; i >= 0; i--)
+    {
+        CVehicle* veh = CPools::GetVehiclePool()->GetSlot(i);
+        if (!veh)
             continue;
 
-        if ((pVeh->GetPosition() - TheCamera.GetPosition()).MagnitudeSqr() < SQR(125.0f)) {
-            CVector vehPos = pVeh->GetPosition();
-            vehPos.z += 0.8f;
+        CVector vehPos = veh->GetPosition();
+        if ((vehPos - camPos).Magnitude() >= 125.0f)
+            continue;
 
-            RwV3d screenPos;
-            float screenW, screenH;
+        RwV3d screenPos;
+        float w, h;
+        CVector checkPos = vehPos + CVector(0.0f, 0.0f, 0.8f);
+        if (CSprite::CalcScreenCoors(checkPos, &screenPos, &w, &h, false))
+        {
+            if (screenPos.x > SCREEN_WIDTH * 0.1f && screenPos.x < SCREEN_WIDTH * 0.9f &&
+                screenPos.y > SCREEN_HEIGHT * 0.1f && screenPos.y < SCREEN_HEIGHT * 0.9f)
+            {
+                CColPoint colPoint;
+                CEntity* hitEntity = nil;
+                CVector rayStart = camPos + camForward * 2.0f;
 
-            if (CSprite::CalcScreenCoors(vehPos, &screenPos, &screenW, &screenH, false)) {
-                if (screenPos.x > SCREEN_WIDTH * 0.1f && screenPos.x < SCREEN_WIDTH * 0.9f &&
-                    screenPos.y > SCREEN_HEIGHT * 0.1f && screenPos.y < SCREEN_HEIGHT * 0.9f) {
-                    
-                    CVector source = TheCamera.GetForward() * 2.0f + TheCamera.GetPosition();
-                    CEntity* pFoundEnt = nil;
-                    CColPoint foundCol;
-
-                    if (!CWorld::ProcessLineOfSight(source, vehPos, foundCol, pFoundEnt, true, true, true, true, true, true, false, false) || 
-                        pFoundEnt == (CEntity*)pVeh) {
-                        pVeh->bHasBeenPhotographed = true;
-                    }
+                if (!CWorld::ProcessLineOfSight(rayStart, checkPos, colPoint, hitEntity, true, true, true, true, true, false, false, false) || hitEntity == shooter)
+                {
+                    veh->bHasBeenPhotographed = true;
                 }
             }
         }
@@ -3806,120 +3843,156 @@ void FireInstantHitParticles(eWeaponType nWeaponType, CVector* pvFireSource, CVe
     }
 }
 
-
-void FireInstantHitBulletImpact(/*TODO*/)
+void FireInstantHitBulletImpact(CColPoint* point, CVector* source)
 {
-    TODO();
-    TODO();
-    TODO();
-    TODO();
+    CVector hitPos = point->point;
+    CVector diff = hitPos - *source;
+    float dist = diff.Magnitude();
+
+    float offsetDist = Min(0.2f, dist * 0.1f);
+    CVector smokePos = hitPos - diff * (offsetDist / dist);
+
+    switch (point->surfaceB)
+    {
+        case SURFACE_GRASS:
+        case SURFACE_MUD_DRY:
+        case SURFACE_SAND:
+        case SURFACE_SAND_BEACH:
+        {
+            CRGBA color(96, 57, 19, 255);
+            CParticle::AddParticle(PARTICLE_FLOOR_HIT, hitPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.0f, color);
+
+            smokePos.x += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            smokePos.y += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            smokePos.z += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            CParticle::AddParticle(PARTICLE_BULLETHIT_SMOKE, smokePos, CVector(0.0f, 0.0f, 0.0f));
+            break;
+        }
+
+        case SURFACE_WATER:
+        {
+            CRGBA color(68, 140, 203, 255);
+            CParticle::AddParticle(PARTICLE_FLOOR_HIT, hitPos, CVector(0.0f, 0.0f, 0.0f), nil, 0.0f, color);
+            CParticle::AddParticle(PARTICLE_RAIN_SPLASH, hitPos, CVector(0.0f, 0.0f, 0.0f));
+            break;
+        }
+
+        default:
+        {
+            for (int32 i = 0; i < 10; i++)
+            {
+                CParticle::AddParticle(PARTICLE_SPARK, hitPos, point->normal * 0.05f);
+            }
+
+            smokePos.x += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            smokePos.y += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            smokePos.z += CGeneral::GetRandomNumberInRange(-0.2f, 0.2f);
+            CParticle::AddParticle(PARTICLE_BULLETHIT_SMOKE, smokePos, CVector(0.0f, 0.0f, 0.0f));
+            break;
+        }
+    }
 }
 
-void FireOneInstantHitRound(CVector* source, CVector* target, int32 damage)
+void FireOneInstantHitRound(CVector const& source, CVector const& target, int32 damage)
 {
-    ASSERT(source != nil);
-    ASSERT(target != nil);
-
-    CParticle::AddParticle(PARTICLE_GUNFLASH, *source, CVector(0.0f, 0.0f, 0.0f));
-
-    CPointLights::AddLight(CPointLights::LIGHT_POINT,
-        *source, CVector(0.0f, 0.0f, 0.0f), 5.0f,
-        1.0f, 0.8f, 0.0f, CPointLights::FOG_NONE, false);
-
     CColPoint point;
-    CEntity* victim;
-    CWorld::ProcessLineOfSight(*source, *target, point, victim, true, true, true, true, true, true, false);
+    CEntity* victim = nil;
 
-    CParticle::AddParticle(PARTICLE_HELI_ATTACK, *source, ((*target) - (*source)) * 0.15f);
+    CParticle::AddParticle(PARTICLE_GUNFLASH, source, CVector(0.0f, 0.0f, 0.0f));
+    CPointLights::AddLight(CPointLights::LIGHT_POINT, source, CVector(0.0f, 0.0f, 0.0f), 5.0f, 1.0f, 0.8f, 0.0f, CPointLights::FOG_NONE, false);
+
+    CWorld::ProcessLineOfSight(source, target, point, victim, true, true, true, true, true, true, false, false, false);
+
+    CVector tracerDir = (target - source) * 0.15f;
+    CParticle::AddParticle(PARTICLE_HELI_ATTACK, source, tracerDir);
 
     if (victim)
     {
         if (victim->IsPed())
         {
-            CPed* victimPed = (CPed*)victim;
-            if (!victimPed->DyingOrDead())
+            CPed* ped = (CPed*)victim;
+            if (!ped->DyingOrDead())
             {
-                CVector pos = victimPed->GetPosition();
+                CVector2D posOffset(source.x - ped->GetPosition().x, source.y - ped->GetPosition().y);
+                int32 localDir = ped->GetLocalDirection(posOffset);
 
-                CVector2D posOffset((*source).x - pos.x, (*source).y - pos.y);
-                int32 localDir = victimPed->GetLocalDirection(posOffset);
-
-                victimPed->ClearAttackByRemovingAnim();
-
-                CAnimBlendAssociation* asoc = victimPed->AddAnimation(victimPed->GetClump(), ASSOCGRP_STD, AnimationId(ANIM_STD_HITBYGUN_FRONT + localDir));
-                ASSERT(asoc != nil);
-                asoc->blendAmount = 0.0f;
-                asoc->blendDelta = 8.0f;
-
-                victimPed->InflictDamage(nil, WEAPONTYPE_UZI, damage, (ePedPieceTypes)point.pieceB, localDir);
-
-                pos.z += 0.8f;
-
-                if (victimPed->GetIsOnScreen())
+                if (ped->CanHitReact())
                 {
-                    if (CGame::nastyGame)
+                    ped->ClearAttackByRemovingAnim();
+                    AnimationId hitAnim = AnimationId(ANIM_STD_HITBYGUN_FRONT + localDir);
+                    if (!TheAnimManager->IsAnimPlaying(ped->GetClump(), hitAnim))
                     {
-                        for (int32 i = 0; i < 4; i++)
-                        {
-                            CVector dir;
-                            dir.x = CGeneral::GetRandomNumberInRange(-0.1f, 0.1f);
-                            dir.y = CGeneral::GetRandomNumberInRange(-0.1f, 0.1f);
-                            dir.z = CGeneral::GetRandomNumberInRange(-0.1f, 0.1f);
+#ifdef FIX_BUGS
+                        CAnimBlendAssociation* anim = ped->AddAnimation(ped->GetClump(), ASSOCGRP_STD, hitAnim);
+#else
+                        CAnimBlendAssociation* anim = TheAnimManager->AddAnimation(ped->GetClump(), ASSOCGRP_STD, hitAnim);
+#endif
+                        ASSERT(anim != nil);
+                        anim->blendAmount = 0.0f;
+                        anim->blendDelta = 8.0f;
+                    }
+                }
 
-                            CParticle::AddParticle(PARTICLE_BLOOD, pos, dir);
-                        }
+                ped->InflictDamage(nil, WEAPONTYPE_UZI, (float)damage, (ePedPieceTypes)point.pieceB, localDir);
+
+                CVector bloodPos = ped->GetPosition();
+                bloodPos.z += 0.8f;
+
+                if (ped->GetIsOnScreen() && CGame::nastyGame)
+                {
+                    for (int32 i = 0; i < 4; i++)
+                    {
+                        CVector bloodDir(
+                            CGeneral::GetRandomNumberInRange(-0.1f, 0.1f),
+                            CGeneral::GetRandomNumberInRange(-0.1f, 0.1f),
+                            CGeneral::GetRandomNumberInRange(-0.1f, 0.1f)
+                        );
+                        CParticle::AddParticle(PARTICLE_BLOOD, bloodPos, bloodDir);
                     }
                 }
             }
         }
         else if (victim->IsVehicle())
-            ((CVehicle*)victim)->InflictDamage(nil, WEAPONTYPE_UZI, damage);
-        // BUG ? no CGlass::WasGlassHitByBullet
+        {
+            CVehicle* veh = (CVehicle*)victim;
+            veh->InflictDamage(nil, WEAPONTYPE_UZI, (float)damage, CVector(0.0f, 0.0f, 0.0f));
+            // BUG ? no CGlass::WasGlassHitByBullet
+        }
 
         switch (victim->GetType())
         {
-            case ENTITY_TYPE_BUILDING:
-            case ENTITY_TYPE_EMPIRE:
-            {
-                PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_GROUND_1, point.point);
-                CParticle::AddParticle(PARTICLE_SMOKE, point.point, CVector(0.0f, 0.0f, 0.01f));
-                break;
-            }
             case ENTITY_TYPE_VEHICLE:
-            {
-                CStats::BulletsThatHit++;
                 DMAudio.PlayOneShot(((CPhysical*)victim)->m_audioEntityId, SOUND_WEAPON_HIT_VEHICLE, 1.0f);
                 break;
-            }
+
             case ENTITY_TYPE_PED:
-            {
-                CStats::BulletsThatHit++;
                 DMAudio.PlayOneShot(((CPhysical*)victim)->m_audioEntityId, SOUND_WEAPON_HIT_PED, 1.0f);
                 ((CPed*)victim)->Say(SOUND_PED_BULLET_HIT);
                 break;
-            }
+
             case ENTITY_TYPE_OBJECT:
-            {
-                CStats::BulletsThatHit++;
                 PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_GROUND_2, point.point);
                 break;
-            }
+
             case ENTITY_TYPE_DUMMY:
-            {
                 PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_GROUND_3, point.point);
                 break;
-            }
-            default:
+
+            case ENTITY_TYPE_BUILDING:
+            case ENTITY_TYPE_EMPIRE:
+                PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_GROUND_1, point.point);
+                CParticle::AddParticle(PARTICLE_SMOKE, point.point, CVector(0.0f, 0.0f, 0.01f));
                 break;
         }
     }
     else
     {
-        float waterLevel;
-        if (CWaterLevel::GetWaterLevel((*target).x, (*target).y, (*target).z + 10.0f, &waterLevel, false))
+        float waterZ;
+        if (CWaterLevel::GetWaterLevel(target.x, target.y, target.z + 10.0f, &waterZ, false))
         {
-            CParticle::AddParticle(PARTICLE_BOAT_SPLASH, CVector((*target).x, (*target).y, waterLevel), CVector(0.0f, 0.0f, 0.01f));
-            PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_WATER, point.point); // no sound(empty)
+            CVector splashPos(target.x, target.y, waterZ);
+            CParticle::AddParticle(PARTICLE_BOAT_SPLASH, splashPos, CVector(0.0f, 0.0f, 0.01f));
+            PlayOneShotScriptObject(SCRIPT_SOUND_BULLET_HIT_WATER, splashPos); // no sound(empty)
         }
     }
 }
@@ -3958,7 +4031,7 @@ void CWeapon::MakePedsJumpAtShot(CPhysical* shooter, CVector* source, CVector* t
             if (ped->GetPosition().x > minx && ped->GetPosition().x < maxx && ped->GetPosition().y > miny && ped->GetPosition().y < maxy && ped->GetPosition().z > minz && ped->GetPosition().z < maxz)
             {
                 if (ped != FindPlayerPed() && !((uint8)(ped->m_randomSeed ^ CGeneral::GetRandomNumber()) & 31))
-                    ped->SetEvasiveDive(shooter, 1);
+                    ped->SetEvasiveDive(shooter, true);
             }
         }
     }
